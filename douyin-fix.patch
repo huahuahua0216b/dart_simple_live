@@ -1,0 +1,1668 @@
+diff --git a/simple_live_app/lib/modules/live_room/live_room_controller.dart b/simple_live_app/lib/modules/live_room/live_room_controller.dart
+index bf689b5..e247f8f 100644
+--- a/simple_live_app/lib/modules/live_room/live_room_controller.dart
++++ b/simple_live_app/lib/modules/live_room/live_room_controller.dart
+@@ -101,7 +101,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+ 
+   /// 直播间加载失败
+   var loadError = false.obs;
+-  Error? error;
++  String? error;
++  StackTrace? _loadTrace;
++  int _roomVersion = 0;
++  int _playVersion = 0;
++  Timer? _watchdog;
++  bool get _recoverPlayback => Platform.isMacOS && site.id == Constant.kDouyin;
++
++  void _cancelPlaybackCheck() {
++    _playVersion++;
++    _watchdog?.cancel();
++    _watchdog = null;
++  }
+ 
+   // 开播时长状态变量
+   var liveDuration = "00:00:00".obs;
+@@ -279,13 +290,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+ 
+   /// 加载直播间信息
+   void loadData() async {
++    final version = ++_roomVersion;
++    _cancelPlaybackCheck();
++    _loadTrace = null;
+     try {
+       SmartDialog.showLoading(msg: "");
+       loadError.value = false;
+       error = null;
+       update();
+       addSysMsg("正在读取直播间信息");
+-      detail.value = await site.liveSite.getRoomDetail(roomId: roomId);
++      final result = await site.liveSite.getRoomDetail(roomId: roomId);
++      if (isClosed || version != _roomVersion) return;
++      detail.value = result;
+ 
+       if (site.id == Constant.kDouyin) {
+         // 1.6.0之前收藏的WebRid
+@@ -331,11 +347,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+       initDanmau();
+       liveDanmaku.start(detail.value?.danmakuData);
+       startLiveDurationTimer(); // 启动开播时长定时器
+-    } catch (e) {
+-      Log.logPrint(e);
+-      //SmartDialog.showToast(e.toString());
++    } catch (e, trace) {
++      if (isClosed || version != _roomVersion) return;
++      _loadTrace = trace;
++      error = e is FormatException
++          ? '直播平台返回的房间数据不完整，请稍后刷新'
++          : '直播间请求失败（${e.runtimeType}），请检查网络后刷新';
+       loadError.value = true;
+-      error = e as Error;
+     } finally {
+       SmartDialog.dismiss(status: SmartStatus.loading);
+     }
+@@ -343,6 +361,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+ 
+   /// 初始化播放器
+   void getPlayQualites() async {
++    final version = _roomVersion;
+     qualites.clear();
+     currentQuality = -1;
+ 
+@@ -350,12 +369,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+       var playQualites =
+           await site.liveSite.getPlayQualites(detail: detail.value!);
+ 
++      if (isClosed || version != _roomVersion) return;
+       if (playQualites.isEmpty) {
+         SmartDialog.showToast("无法读取播放清晰度");
+         return;
+       }
+       qualites.value = playQualites;
+       var qualityLevel = await getQualityLevel();
++      if (isClosed || version != _roomVersion) return;
+       if (qualityLevel == 2) {
+         //最高
+         currentQuality = 0;
+@@ -390,12 +411,15 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+   }
+ 
+   void getPlayUrl() async {
++    _cancelPlaybackCheck();
++    final version = _playVersion;
+     playUrls.clear();
+     currentQualityInfo.value = qualites[currentQuality].quality;
+     currentLineInfo.value = "";
+     currentLineIndex = -1;
+     var playUrl = await site.liveSite
+         .getPlayUrls(detail: detail.value!, quality: qualites[currentQuality]);
++    if (isClosed || version != _playVersion) return;
+     if (playUrl.urls.isEmpty) {
+       SmartDialog.showToast("无法读取播放地址");
+       return;
+@@ -406,16 +430,80 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+     currentLineInfo.value = "线路${currentLineIndex + 1}";
+     //重置错误次数
+     mediaErrorRetryCount = 0;
+-    initPlaylist();
++    if (_recoverPlayback) {
++      _openLine();
++    } else {
++      initPlaylist();
++    }
+   }
+ 
+   void changePlayLine(int index) {
++    if (index < 0 || index >= playUrls.length) return;
++    if (_recoverPlayback) {
++      currentLineIndex = index;
++      _openLine();
++      return;
++    }
+     currentLineIndex = index;
+     //重置错误次数
+     mediaErrorRetryCount = 0;
+     setPlayer();
+   }
+ 
++  // Open one live stream at a time. A playlist can advance independently
++  // of the selected line, and jumping to the current index may do nothing.
++  Future<void> _openLine() async {
++    _cancelPlaybackCheck();
++    final version = _playVersion;
++    final url = playUrls[currentLineIndex];
++    currentLineInfo.value = '线路${currentLineIndex + 1}';
++    var idle = 0;
++    var position = Duration.zero;
++    _watchdog = Timer.periodic(const Duration(seconds: 1), (_) {
++      if (version != _playVersion || isClosed) return;
++      final state = player.state;
++      if (state.position != position || isBackground ||
++          (!state.playing && !state.buffering && !state.completed)) {
++        position = state.position;
++        idle = 0;
++      } else if (++idle >= 15) {
++        _nextStream();
++      }
++    });
++    try {
++      await initializePlayer();
++      if (version != _playVersion || isClosed) return;
++      await player.open(Media(
++        AppSettingsController.instance.playerForceHttps.value
++            ? url.replaceFirst(RegExp('^http://'), 'https://') : url,
++        httpHeaders: playHeaders,
++      )).timeout(const Duration(seconds: 16));
++    } catch (_) {
++      if (version == _playVersion && !isClosed) _nextStream();
++    }
++  }
++
++  void _nextStream() {
++    if (_watchdog == null || isClosed) return;
++    _cancelPlaybackCheck();
++    final version = _playVersion;
++    // Coalesce error and completion notifications from the same failed URL.
++    Future<void>.delayed(const Duration(milliseconds: 500), () {
++      if (version != _playVersion || isClosed) return;
++      if (currentLineIndex + 1 < playUrls.length) {
++        currentLineIndex++;
++        _openLine();
++      } else if (currentQuality + 1 < qualites.length) {
++        currentQuality++;
++        getPlayUrl();
++      } else {
++        player.stop();
++        error = '当前直播线路均无法播放，请刷新获取新地址';
++        loadError.value = true;
++      }
++    });
++  }
++
+   void initPlaylist() async {
+     currentLineInfo.value = "线路${currentLineIndex + 1}";
+     errorMsg.value = "";
+@@ -443,6 +531,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+ 
+   @override
+   void mediaEnd() async {
++    if (_recoverPlayback) {
++      _nextStream();
++      return;
++    }
+     super.mediaEnd();
+     if (mediaErrorRetryCount < 2) {
+       Log.d("播放结束，尝试第${mediaErrorRetryCount + 1}次刷新");
+@@ -470,6 +562,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+   int mediaErrorRetryCount = 0;
+   @override
+   void mediaError(String error) async {
++    if (_recoverPlayback) {
++      _nextStream();
++      return;
++    }
+     super.mediaEnd();
+     if (mediaErrorRetryCount < 2) {
+       Log.d("播放失败，尝试第${mediaErrorRetryCount + 1}次刷新");
+@@ -974,6 +1070,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+       return;
+     }
+ 
++    _roomVersion++;
++    _cancelPlaybackCheck();
+     rxSite.value = site;
+     rxRoomId.value = roomId;
+ 
+@@ -999,7 +1097,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+ 错误信息：
+ ${error?.toString()}
+ ----------------
+-${error?.stackTrace}''');
++${_loadTrace}''');
+     SmartDialog.showToast("已复制错误信息");
+   }
+ 
+@@ -1053,6 +1151,8 @@ ${error?.stackTrace}''');
+ 
+   @override
+   void onClose() {
++    _roomVersion++;
++    _cancelPlaybackCheck();
+     WidgetsBinding.instance.removeObserver(this);
+     scrollController.removeListener(scrollListener);
+     autoExitTimer?.cancel();
+diff --git a/simple_live_app/lib/modules/mine/account/account_controller.dart b/simple_live_app/lib/modules/mine/account/account_controller.dart
+index 31fbeea..ce598a0 100644
+--- a/simple_live_app/lib/modules/mine/account/account_controller.dart
++++ b/simple_live_app/lib/modules/mine/account/account_controller.dart
+@@ -7,7 +7,6 @@ import 'package:simple_live_app/app/utils.dart';
+ import 'package:simple_live_app/routes/route_path.dart';
+ import 'package:simple_live_app/services/bilibili_account_service.dart';
+ import 'package:simple_live_app/services/douyin_account_service.dart';
+-import 'package:simple_live_core/simple_live_core.dart';
+ 
+ class AccountController extends GetxController {
+   void bilibiliTap() async {
+@@ -81,10 +80,10 @@ class AccountController extends GetxController {
+ 
+   void douyinTap() async {
+     if (DouyinAccountService.instance.hasCookie.value) {
+-      var result = await Utils.showAlertDialog("确定要清除自定义 ttwid 吗？", title: "清除配置");
++      var result = await Utils.showAlertDialog("确定要清除自定义抖音 Cookie 吗？", title: "清除配置");
+       if (result) {
+         DouyinAccountService.instance.clearCookie();
+-        SmartDialog.showToast("已清除自定义 ttwid，将使用默认 ttwid");
++        SmartDialog.showToast("已清除自定义 Cookie，将自动获取访客会话");
+       }
+     } else {
+       doDouyinCookieConfig();
+@@ -102,14 +101,14 @@ class AccountController extends GetxController {
+ 
+     Get.dialog(
+       AlertDialog(
+-        title: const Text("配置抖音 ttwid"),
++        title: const Text("配置抖音 Cookie"),
+         content: SingleChildScrollView(
+           child: Column(
+             mainAxisSize: MainAxisSize.min,
+             crossAxisAlignment: CrossAxisAlignment.start,
+             children: [
+               const Text(
+-                "默认已内置有效的 ttwid，可观看所有画质（包括蓝光）。\n如有需要可自定义配置。",
++                "推荐和分类自动获取访客会话。搜索需要完整的登录 Cookie；也可只填写 ttwid。Cookie 仅保存到本机，请勿分享。",
+                 style: TextStyle(fontSize: 12, color: Colors.grey),
+               ),
+               const SizedBox(height: 12),
+@@ -117,22 +116,17 @@ class AccountController extends GetxController {
+                 controller: controller,
+                 maxLines: 3,
+                 decoration: const InputDecoration(
+-                  hintText: "请粘贴 ttwid 值（留空则使用默认值）",
++                  hintText: "完整登录 Cookie 或 ttwid（留空则自动获取）",
+                   border: OutlineInputBorder(),
+                 ),
+               ),
+               const SizedBox(height: 8),
+               TextButton.icon(
+                 onPressed: () {
+-                  // 提取 ttwid 的值部分（去掉 "ttwid=" 前缀）
+-                  var defaultValue = DouyinSite.kDefaultCookie;
+-                  if (defaultValue.startsWith('ttwid=')) {
+-                    defaultValue = defaultValue.substring(6); // 去掉 "ttwid="
+-                  }
+-                  controller.text = defaultValue;
++                  controller.clear();
+                 },
+                 icon: const Icon(Icons.restore),
+-                label: const Text("恢复默认 ttwid"),
++                label: const Text("自动获取访客会话"),
+               ),
+             ],
+           ),
+@@ -148,15 +142,15 @@ class AccountController extends GetxController {
+               Get.back();
+               if (input.isEmpty) {
+                 DouyinAccountService.instance.clearCookie();
+-                SmartDialog.showToast("已清除自定义 Cookie，将使用默认 ttwid");
++                SmartDialog.showToast("已清除自定义 Cookie，将自动获取访客会话");
+               } else {
+                 // 如果用户只输入了 ttwid 值，自动添加 "ttwid=" 前缀
+                 var cookie = input;
+-                if (!input.startsWith('ttwid=')) {
++                if (!input.contains('=')) {
+                   cookie = 'ttwid=$input';
+                 }
+                 DouyinAccountService.instance.setCookie(cookie);
+-                SmartDialog.showToast("ttwid 已保存");
++                SmartDialog.showToast("抖音 Cookie 已保存");
+               }
+             },
+             child: const Text("确定"),
+diff --git a/simple_live_app/lib/modules/mine/account/account_page.dart b/simple_live_app/lib/modules/mine/account/account_page.dart
+index 7ea0fed..237f591 100644
+--- a/simple_live_app/lib/modules/mine/account/account_page.dart
++++ b/simple_live_app/lib/modules/mine/account/account_page.dart
+@@ -70,7 +70,7 @@ class AccountPage extends GetView<AccountController> {
+               title: const Text("抖音直播"),
+               subtitle: Text(DouyinAccountService.instance.hasCookie.value
+                   ? "已自定义（${DouyinAccountService.instance.cookie.length} 字符）"
+-                  : "使用默认 ttwid"),
++                  : "自动获取访客会话"),
+               trailing: DouyinAccountService.instance.hasCookie.value
+                   ? const Icon(Icons.delete_outline)
+                   : const Icon(Icons.chevron_right),
+diff --git a/simple_live_app/lib/modules/search/douyin/douyin_search_controller.dart b/simple_live_app/lib/modules/search/douyin/douyin_search_controller.dart
+index 954e0a2..93cf2ba 100644
+--- a/simple_live_app/lib/modules/search/douyin/douyin_search_controller.dart
++++ b/simple_live_app/lib/modules/search/douyin/douyin_search_controller.dart
+@@ -1,23 +1,67 @@
++import 'dart:async';
++import 'dart:convert';
+ import 'dart:io';
+ 
+ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+ import 'package:get/get.dart';
++import 'package:path_provider/path_provider.dart';
+ import 'package:simple_live_app/app/controller/base_controller.dart';
+ import 'package:simple_live_app/app/sites.dart';
+ import 'package:simple_live_app/routes/app_navigation.dart';
+ import 'package:simple_live_app/routes/route_path.dart';
+-import 'package:simple_live_core/simple_live_core.dart';
++import 'package:simple_live_app/services/douyin_account_service.dart';
+ import 'package:url_launcher/url_launcher_string.dart';
++import 'package:simple_live_core/simple_live_core.dart';
++import 'douyin_search_results.dart';
+ 
+-class DouyinSearchController extends BaseController {
++class DouyinSearchController extends BasePageController<LiveRoomItem> {
+   InAppWebViewController? webViewController;
++  final showVerification = false.obs;
++  final webViewRevision = 0.obs;
++  Timer? _timeout;
++  Timer? _resultPoll;
++  bool _polling = false;
++  int _generation = 0;
++  final Set<int> _offsets = {};
++  bool _waiting = false;
+ 
+-  void onWebViewCreated(InAppWebViewController controller) {
++  Future<void> onWebViewCreated(InAppWebViewController controller, int revision) async {
++    if (revision != _generation) return;
+     webViewController = controller;
++    controller.addJavaScriptHandler(handlerName: 'douyinSearchResults', callback: (args) {
++      if (revision == _generation && args.isNotEmpty && args.first is Map) {
++        acceptResults({...args.first as Map, 'generation': '$revision'});
++      }
++      return null;
++    });
++    _resultPoll?.cancel();
++    _resultPoll = Timer.periodic(const Duration(seconds: 1), (_) => _pollResults(controller, revision));
++    try {
++      // Seed only Douyin cookies; never replace cookies for other sites.
++      final manager = CookieManager.instance();
++      for (final pair in DouyinAccountService.instance.cookie.split(';')) {
++        final separator = pair.indexOf('=');
++        if (separator <= 0) continue;
++        await manager.setCookie(
++          url: WebUri('https://www.douyin.com'),
++          name: pair.substring(0, separator).trim(),
++          value: pair.substring(separator + 1).trim(),
++          domain: '.douyin.com',
++          path: '/',
++          isSecure: true,
++        );
++      }
++      if (revision != _generation || searchMode.value != 0) return;
++      if (keyword.isNotEmpty) _beginWaiting();
++      await controller.loadUrl(urlRequest: URLRequest(url: WebUri(searchUrl)));
++    } catch (_) {
++      if (revision != _generation) return;
++      pageLoadding.value = false;
++      pageError.value = true;
++      errorMsg.value = '抖音搜索加载失败，请重试';
++    }
+   }
+ 
+-  RxList<LiveRoomItem> list = <LiveRoomItem>[].obs;
+-
+   String keyword = "";
+ 
+   /// 搜索模式，0=直播间，1=主播
+@@ -27,44 +71,159 @@ class DouyinSearchController extends BaseController {
+     this.site,
+   );
+ 
+-  var searchUrl = "https://www.douyin.com/search/dnf?type=live";
++  var searchUrl = 'https://www.douyin.com/';
++  String? _loadedUrl;
+ 
+-  void reloadWebView() {
+-    if (keyword.isEmpty) {
++  Future<void> reloadWebView({bool force = false}) async {
++    final nextUrl = keyword.isEmpty ? 'https://www.douyin.com/' :
++        'https://www.douyin.com/search/${Uri.encodeComponent(keyword)}?type=live';
++    if (!force && _loadedUrl == nextUrl && searchMode.value == 0) return;
++    _generation++;
++    _resultPoll?.cancel();
++    webViewController = null;
++    _timeout?.cancel();
++    _waiting = false;
++    _offsets.clear();
++    list.clear();
++    pageEmpty.value = false;
++    pageError.value = false;
++    canLoadMore.value = false;
++    showVerification.value = false;
++    if (searchMode.value != 0) {
++      pageLoadding.value = false;
++      pageError.value = true;
++      errorMsg.value = '抖音暂不支持搜索主播，请直接搜索直播间';
++      webViewRevision.value = _generation;
+       return;
+     }
+-    searchUrl =
+-        "https://www.douyin.com/search/${Uri.encodeComponent(keyword)}?type=live";
+-    if (Platform.isAndroid || Platform.isIOS) {
+-      webViewController!.loadUrl(
+-        urlRequest: URLRequest(
+-          url: WebUri(searchUrl),
+-        ),
+-      );
++    searchUrl = keyword.isEmpty
++        ? 'https://www.douyin.com/'
++        : 'https://www.douyin.com/search/${Uri.encodeComponent(keyword)}?type=${searchMode.value == 0 ? 'live' : 'user'}';
++    _loadedUrl = searchUrl;
++    pageLoadding.value = keyword.isNotEmpty;
++    // Recreate WKWebView with its bridge and scripts intact for each search.
++    webViewRevision.value = _generation;
++  }
++
++  void _beginWaiting() {
++    _waiting = true;
++    pageLoadding.value = list.isEmpty;
++    _timeout?.cancel();
++    _timeout = Timer(const Duration(seconds: 35), () async {
++      if (!_waiting) return;
++      _waiting = false;
++      pageLoadding.value = false;
++      pageError.value = true;
++      errorMsg.value = '抖音搜索超时，请重试或打开登录验证';
++      await _writeDiagnostic();
++    });
++  }
++
++  Future<void> _pollResults(InAppWebViewController controller, int revision) async {
++    if (_polling || revision != _generation) return;
++    _polling = true;
++    try {
++      final raw = await controller.evaluateJavascript(source:
++          'JSON.stringify((window.simpleLiveSearchResponses || []).splice(0))');
++      final responses = raw is String ? jsonDecode(raw) : raw;
++      if (revision != _generation || responses is! List) return;
++      for (final payload in responses) {
++        if (payload is Map) acceptResults({...payload, 'generation': '$revision'});
++      }
++    } catch (_) {
++      // Navigation can briefly make the JavaScript context unavailable.
++    } finally {
++      _polling = false;
+     }
+   }
+ 
+-  void onLoadStop(InAppWebViewController controller, Uri? uri) async {
++  Future<void> _writeDiagnostic() async {
++    try {
++      // Store only capture metadata; never cookies, request URLs, or raw results.
++      final metadata = await webViewController?.evaluateJavascript(source: '''
++        JSON.stringify({capture: window.simpleLiveSearchDebug || null,
++          bridge: !!(window.flutter_inappwebview && window.flutter_inappwebview.callHandler),
++          ready: document.readyState})
++      ''');
++      final directory = await getApplicationSupportDirectory();
++      await File('${directory.path}/douyin-search-diagnostic.json').writeAsString(
++        jsonEncode({'generation': _generation, 'keyword': keyword, 'browser': metadata}),
++      );
++    } catch (_) {}
++  }
++
++  void acceptResults(Map payload) {
++    final uri = Uri.tryParse(payload['url']?.toString() ?? '');
++    if (uri == null || uri.host != 'www.douyin.com' ||
++        uri.path != '/aweme/v1/web/live/search/' ||
++        uri.queryParameters['keyword']?.trim().toLowerCase() != keyword.trim().toLowerCase() || searchMode.value != 0 ||
++        payload['generation']?.toString() != '$_generation') return;
++    final offset = int.tryParse(uri.queryParameters['offset'] ?? '0') ?? 0;
++    if (_offsets.contains(offset)) return;
++    try {
++      final result = DouyinSearchResults.parse(payload['data'] as Map);
++      _offsets.add(offset);
++      final ids = list.map((room) => room.roomId).toSet();
++      list.addAll(result.items.where((room) => ids.add(room.roomId)));
++      pageEmpty.value = list.isEmpty;
++      pageError.value = false;
++      canLoadMore.value = result.hasMore;
++    } catch (e) {
++      pageError.value = true;
++      errorMsg.value = e is FormatException ? e.message : '抖音搜索返回格式异常';
++    }
++    _waiting = false;
++    _timeout?.cancel();
+     pageLoadding.value = false;
+   }
+ 
+-  void onLoadStart(InAppWebViewController controller, Uri? uri) async {
+-    pageLoadding.value = true;
++  int get generation => _generation;
++
++  @override
++  Future refreshData() => reloadWebView(force: true);
++
++  @override
++  Future loadData() async {
++    if (_waiting || !canLoadMore.value || showVerification.value) return;
++    _beginWaiting();
++    // Use Douyin's initialized request SDK to sign the next page in the browser.
++    await webViewController?.evaluateJavascript(source: '''
++      window.simpleLiveLoadMore && window.simpleLiveLoadMore();
++    ''');
++  }
++
++  @override
++  void onClose() {
++    _timeout?.cancel();
++    _resultPoll?.cancel();
++    webViewController?.removeJavaScriptHandler(handlerName: 'douyinSearchResults');
++    scrollController.dispose();
++    easyRefreshController.dispose();
++    super.onClose();
++  }
++
++  static String? roomIdFromUri(Uri? uri) {
++    if (uri == null || uri.scheme != 'https' || uri.host != 'live.douyin.com') {
++      return null;
++    }
++    if (uri.pathSegments.length != 1) return null;
++    final id = uri.pathSegments.single;
++    return RegExp(r'^\d{1,16}$').hasMatch(id) ? id : null;
++  }
++
++  bool openLiveRoom(Uri? uri) {
++    final id = roomIdFromUri(uri);
++    if (id == null) return false;
++    AppNavigator.toLiveRoomDetail(site: site, roomId: id);
++    return true;
+   }
+ 
+   Future<bool?> onCreateWindow(InAppWebViewController controller,
+       CreateWindowAction createWindowAction) async {
+-    if (createWindowAction.request.url?.host == "live.douyin.com") {
+-      {
+-        var regExp = RegExp(r"live\.douyin\.com/([\d|\w]+)");
+-        var id = regExp
+-                .firstMatch(createWindowAction.request.url.toString())
+-                ?.group(1) ??
+-            "";
+-
+-        AppNavigator.toLiveRoomDetail(site: site, roomId: id);
+-        return false;
+-      }
++    final uri = createWindowAction.request.url;
++    if (!openLiveRoom(uri) && uri != null && uri.scheme == 'https' &&
++        (uri.host == 'douyin.com' || uri.host.endsWith('.douyin.com'))) {
++      await controller.loadUrl(urlRequest: URLRequest(url: uri));
+     }
+ 
+     return false;
+diff --git a/simple_live_app/lib/modules/search/douyin/douyin_search_results.dart b/simple_live_app/lib/modules/search/douyin/douyin_search_results.dart
+new file mode 100644
+index 0000000..e1ab319
+--- /dev/null
++++ b/simple_live_app/lib/modules/search/douyin/douyin_search_results.dart
+@@ -0,0 +1,108 @@
++import 'dart:convert';
++
++import 'package:simple_live_core/simple_live_core.dart';
++
++class DouyinSearchResults {
++  final List<LiveRoomItem> items;
++  final bool hasMore;
++  DouyinSearchResults(this.items, this.hasMore);
++
++  static DouyinSearchResults parse(Map data) {
++    if (data['status_code'] == 2483 ||
++        data['search_nil_info']?['search_nil_type'] == 'verify_check') {
++      throw const FormatException('抖音需要登录或验证，请完成验证后重试');
++    }
++    if (data['status_code'] != 0 || data['data'] is! List) {
++      throw const FormatException('抖音搜索返回格式异常');
++    }
++    final items = <LiveRoomItem>[];
++    final ids = <String>{};
++    for (final entry in data['data']) {
++      try {
++        final raw = entry['lives']['rawdata'];
++        final room = raw is String ? jsonDecode(raw) : raw;
++        final owner = room['owner'];
++        final id = owner['web_rid']?.toString() ?? '';
++        if (!RegExp(r'^\d{1,16}$').hasMatch(id) || !ids.add(id)) continue;
++        final covers = room['cover']?['url_list'];
++        items.add(LiveRoomItem(
++          roomId: id,
++          title: room['title']?.toString() ?? '',
++          cover: covers is List && covers.isNotEmpty ? covers.first.toString() : '',
++          userName: owner['nickname']?.toString() ?? '',
++          online: int.tryParse((room['stats']?['total_user'] ??
++              room['room_view_stats']?['display_value'] ?? 0).toString()) ?? 0,
++        ));
++      } catch (_) {
++        // Mixed search payloads can include advertisements instead of rooms.
++      }
++    }
++    if ((data['data'] as List).isNotEmpty && items.isEmpty) {
++      throw const FormatException('抖音搜索结果格式已变化');
++    }
++    return DouyinSearchResults(items, data['has_more'] == 1 || data['has_more'] == true);
++  }
++}
++
++const douyinSearchCaptureScript = r'''
++(() => {
++  const generation = '__SIMPLE_LIVE_GENERATION__';
++  window.simpleLiveSearchResponses = [];
++  window.simpleLiveSearchDebug = {generation, captured: 0};
++  let nextUrl = null;
++  window.simpleLiveLoadMore = () => {
++    if (!nextUrl) return false;
++    const request = new XMLHttpRequest();
++    request.open('GET', nextUrl);
++    request.withCredentials = true;
++    request.send();
++    return true;
++  };
++  const send = (url, data) => {
++    try {
++      const u = new URL(url, location.href);
++      if (u.origin !== 'https://www.douyin.com' ||
++          u.pathname !== '/aweme/v1/web/live/search/') return;
++      if (data.status_code === 0 && (data.has_more === 1 || data.has_more === true)) {
++        const next = new URL(u.href);
++        ['a_bogus', 'msToken', '_signature'].forEach(key => next.searchParams.delete(key));
++        const offset = Number(u.searchParams.get('offset') || 0);
++        const cursor = Number(data.cursor);
++        next.searchParams.set('offset', String(Number.isFinite(cursor) && cursor > offset
++          ? cursor : offset + Number(u.searchParams.get('count') || 10)));
++        nextUrl = next.href;
++      } else nextUrl = null;
++      const payload = {url: u.href, data, generation};
++      window.simpleLiveSearchDebug = {generation,
++        captured: window.simpleLiveSearchDebug.captured + 1,
++        keyword: u.searchParams.get('keyword'), offset: u.searchParams.get('offset'),
++        status: data.status_code, count: Array.isArray(data.data) ? data.data.length : -1};
++      window.simpleLiveSearchResponses.push(payload);
++      if (window.simpleLiveSearchResponses.length > 8) window.simpleLiveSearchResponses.shift();
++      const deliver = () => window.flutter_inappwebview.callHandler('douyinSearchResults', payload);
++      if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) deliver();
++      else window.addEventListener('flutterInAppWebViewPlatformReady', deliver, {once: true});
++    } catch (_) {}
++  };
++  const open = XMLHttpRequest.prototype.open;
++  XMLHttpRequest.prototype.open = function(method, url, ...args) {
++    this.addEventListener('load', () => {
++      try { send(this.responseURL || url, this.responseType === 'json' ? this.response : JSON.parse(this.responseText)); } catch (_) {}
++    }, {once: true});
++    return open.call(this, method, url, ...args);
++  };
++  const fetch = window.fetch;
++  window.fetch = async function(...args) {
++    const response = await fetch.apply(this, args);
++    const url = response.url || (typeof args[0] === 'string' ? args[0] : args[0].url);
++    if (url.includes('/aweme/v1/web/live/search/')) {
++      response.clone().json().then(data => send(url, data)).catch(() => {});
++    }
++    return response;
++  };
++  setInterval(() => document.querySelectorAll('video,audio').forEach(media => {
++    media.muted = true;
++    media.pause();
++  }), 1000);
++})();
++''';
+diff --git a/simple_live_app/lib/modules/search/douyin/douyin_search_view.dart b/simple_live_app/lib/modules/search/douyin/douyin_search_view.dart
+index 67d1593..21e8cfc 100644
+--- a/simple_live_app/lib/modules/search/douyin/douyin_search_view.dart
++++ b/simple_live_app/lib/modules/search/douyin/douyin_search_view.dart
+@@ -1,14 +1,14 @@
+-import 'dart:io';
++import 'dart:collection';
+ 
+ import 'package:flutter/material.dart';
+ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+-
+ import 'package:get/get.dart';
+ import 'package:simple_live_app/app/app_style.dart';
+-import 'package:simple_live_app/modules/search/douyin/douyin_search_controller.dart';
+-import 'package:simple_live_app/routes/app_navigation.dart';
+ import 'package:simple_live_app/widgets/keep_alive_wrapper.dart';
+-import 'package:simple_live_app/widgets/status/app_loadding_widget.dart';
++import 'package:simple_live_app/widgets/live_room_card.dart';
++import 'package:simple_live_app/widgets/page_grid_view.dart';
++import 'douyin_search_controller.dart';
++import 'douyin_search_results.dart';
+ 
+ class DouyinSearchView extends StatelessWidget {
+   const DouyinSearchView({Key? key}) : super(key: key);
+@@ -16,75 +16,65 @@ class DouyinSearchView extends StatelessWidget {
+ 
+   @override
+   Widget build(BuildContext context) {
+-    var roomRowCount = MediaQuery.of(context).size.width ~/ 200;
+-    if (roomRowCount < 2) roomRowCount = 2;
+-
+-    var userRowCount = MediaQuery.of(context).size.width ~/ 500;
+-    if (userRowCount < 1) userRowCount = 1;
+-    return KeepAliveWrapper(
+-      child: Stack(
+-        children: [
+-          SizedBox(
+-            width: double.infinity,
+-            height: double.infinity,
+-            child: Center(
+-              child: Padding(
+-                padding: AppStyle.edgeInsetsA12,
+-                child: Column(
+-                  mainAxisSize: MainAxisSize.min,
+-                  crossAxisAlignment: CrossAxisAlignment.center,
+-                  children: [
+-                    const Text(
+-                      "暂不支持抖音搜索，请打开浏览器搜索，然后复制直播间链接进行解析",
+-                      textAlign: TextAlign.center,
+-                    ),
+-                    TextButton.icon(
+-                      onPressed: controller.openBrowser,
+-                      icon: const Icon(Icons.open_in_browser),
+-                      label: const Text("打开浏览器"),
+-                    ),
+-                  ],
+-                ),
+-              ),
++    final columns = (MediaQuery.of(context).size.width ~/ 200).clamp(2, 12);
++    return KeepAliveWrapper(child: Stack(children: [
++      // Keep the browser mounted at full size so Douyin's search SDK can run.
++      Obx(() {
++        final revision = controller.webViewRevision.value;
++        return IgnorePointer(
++        ignoring: !controller.showVerification.value,
++        child: Opacity(
++          opacity: controller.showVerification.value ? 1 : 0,
++          child: InAppWebView(
++            key: ValueKey(revision),
++            initialUserScripts: UnmodifiableListView<UserScript>([
++              UserScript(source: douyinSearchCaptureScript.replaceAll(
++                  '__SIMPLE_LIVE_GENERATION__', '$revision'),
++                  injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START),
++            ]),
++            onWebViewCreated: (webController) => controller.onWebViewCreated(webController, revision),
++            initialSettings: InAppWebViewSettings(
++              userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
++              useShouldOverrideUrlLoading: true,
++              supportMultipleWindows: true,
++              mediaPlaybackRequiresUserGesture: true,
+             ),
++            onCreateWindow: controller.onCreateWindow,
++            shouldOverrideUrlLoading: (_, action) async =>
++                controller.openLiveRoom(action.request.url)
++                    ? NavigationActionPolicy.CANCEL : NavigationActionPolicy.ALLOW,
++            onReceivedError: (_, request, error) {
++              if (revision == controller.generation && request.isForMainFrame == true) {
++                controller.pageLoadding.value = false;
++                controller.pageError.value = true;
++                controller.errorMsg.value = '抖音搜索加载失败，请重试';
++              }
++            },
+           ),
+-          if (Platform.isAndroid || Platform.isIOS)
+-            InAppWebView(
+-              onWebViewCreated: controller.onWebViewCreated,
+-              onLoadStop: controller.onLoadStop,
+-              onLoadStart: controller.onLoadStart,
+-              initialSettings: InAppWebViewSettings(
+-                useOnLoadResource: true,
+-                userAgent:
+-                    "Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1 Edg/118.0.0.0",
+-                useShouldOverrideUrlLoading: true,
+-              ),
+-              onCreateWindow: controller.onCreateWindow,
+-              shouldOverrideUrlLoading:
+-                  (webController, navigationAction) async {
+-                var uri = navigationAction.request.url;
+-                if (uri == null) {
+-                  return NavigationActionPolicy.ALLOW;
+-                }
+-                if (uri.host == "live.douyin.com") {
+-                  var regExp = RegExp(r"live\.douyin\.com/([\d|\w]+)");
+-                  var id = regExp.firstMatch(uri.toString())?.group(1) ?? "";
+-
+-                  AppNavigator.toLiveRoomDetail(
+-                      site: controller.site, roomId: id);
+-                  return NavigationActionPolicy.CANCEL;
+-                }
+-                return NavigationActionPolicy.ALLOW;
+-              },
+-            ),
+-          Obx(
+-            () => Visibility(
+-              visible: controller.pageLoadding.value,
+-              child: const AppLoaddingWidget(),
+-            ),
++        ),
++      ); }),
++      Obx(() => controller.showVerification.value ? const SizedBox.shrink() :
++        ColoredBox(color: Theme.of(context).scaffoldBackgroundColor,
++          child: PageGridView(
++            pageController: controller,
++            padding: AppStyle.edgeInsetsA12,
++            mainAxisSpacing: 12,
++            crossAxisSpacing: 12,
++            crossAxisCount: columns,
++            showPageLoadding: true,
++            itemBuilder: (_, i) => LiveRoomCard(controller.site, controller.list[i]),
+           ),
+-        ],
+-      ),
+-    );
++        )),
++      Obx(() => controller.showVerification.value
++          ? Positioned(top: 8, right: 8, child: FilledButton.icon(
++              icon: const Icon(Icons.check), label: const Text('完成验证，重新搜索'),
++              onPressed: () => controller.reloadWebView(force: true)))
++          : controller.pageError.value && controller.searchMode.value == 0
++              ? Positioned(bottom: 16, left: 16, child: TextButton.icon(
++                  icon: const Icon(Icons.account_circle_outlined),
++                  label: const Text('登录 / 验证'),
++                  onPressed: () => controller.showVerification.value = true))
++              : const SizedBox.shrink()),
++    ]));
+   }
+ }
+diff --git a/simple_live_app/lib/modules/search/search_controller.dart b/simple_live_app/lib/modules/search/search_controller.dart
+index e8f242c..f9b3d5f 100644
+--- a/simple_live_app/lib/modules/search/search_controller.dart
++++ b/simple_live_app/lib/modules/search/search_controller.dart
+@@ -1,13 +1,18 @@
+ import 'dart:async';
++import 'dart:io';
+ 
+ import 'package:flutter/material.dart';
+ 
+ import 'package:get/get.dart';
+ import 'package:simple_live_app/app/sites.dart';
++import 'package:simple_live_app/app/constant.dart';
++import 'package:simple_live_app/modules/search/douyin/douyin_search_controller.dart';
+ import 'package:simple_live_app/modules/search/search_list_controller.dart';
+ 
+ class AppSearchController extends GetxController
+     with GetSingleTickerProviderStateMixin {
++  static bool usesWebSearch(Site site) =>
++      Platform.isMacOS && site.id == Constant.kDouyin;
+   late TabController tabController;
+   int index = 0;
+ 
+@@ -23,9 +28,11 @@ class AppSearchController extends GetxController
+       }
+ 
+       index = currentIndex;
+-      // if (Sites.supportSites[index].id == Constant.kDouyin) {
+-      //   return;
+-      // }
++      final site = Sites.supportSites[index];
++      if (usesWebSearch(site)) {
++        Get.find<DouyinSearchController>().reloadWebView();
++        return;
++      }
+ 
+       var controller =
+           Get.find<SearchListController>(tag: Sites.supportSites[index].id);
+@@ -45,14 +52,11 @@ class AppSearchController extends GetxController
+   @override
+   void onInit() {
+     for (var site in Sites.supportSites) {
+-      // if (site.id == Constant.kDouyin) {
+-      //   Get.put(DouyinSearchController(site));
+-      // } else {
+-      Get.put(
+-        SearchListController(site),
+-        tag: site.id,
+-      );
+-      //}
++      if (usesWebSearch(site)) {
++        Get.put(DouyinSearchController(site));
++      } else {
++        Get.put(SearchListController(site), tag: site.id);
++      }
+     }
+ 
+     super.onInit();
+@@ -63,28 +67,30 @@ class AppSearchController extends GetxController
+       return;
+     }
+     for (var site in Sites.supportSites) {
+-      // if (site.id == Constant.kDouyin) {
+-      //   var controller = Get.find<DouyinSearchController>();
+-      //   controller.keyword = searchController.text;
+-      //   controller.searchMode.value = searchMode.value;
+-      //   controller.reloadWebView();
+-      // } else {
+-      var controller = Get.find<SearchListController>(tag: site.id);
+-      controller.clear();
+-      controller.keyword = searchController.text;
+-      controller.searchMode.value = searchMode.value;
+-      //}
++      if (usesWebSearch(site)) {
++        final controller = Get.find<DouyinSearchController>();
++        controller.keyword = searchController.text.trim();
++        controller.searchMode.value = searchMode.value;
++      } else {
++        final controller = Get.find<SearchListController>(tag: site.id);
++        controller.clear();
++        controller.keyword = searchController.text;
++        controller.searchMode.value = searchMode.value;
++      }
++    }
++    final site = Sites.supportSites[index];
++    if (usesWebSearch(site)) {
++      Get.find<DouyinSearchController>().reloadWebView(force: true);
++    } else {
++      Get.find<SearchListController>(tag: site.id).refreshData();
+     }
+-    // if (Sites.supportSites[index].id != Constant.kDouyin) {
+-    var controller =
+-        Get.find<SearchListController>(tag: Sites.supportSites[index].id);
+-    controller.refreshData();
+-    //}
+   }
+ 
+   @override
+   void onClose() {
+     streamSubscription?.cancel();
++    searchController.dispose();
++    tabController.dispose();
+     super.onClose();
+   }
+ }
+diff --git a/simple_live_app/lib/modules/search/search_page.dart b/simple_live_app/lib/modules/search/search_page.dart
+index 03ba186..1021322 100644
+--- a/simple_live_app/lib/modules/search/search_page.dart
++++ b/simple_live_app/lib/modules/search/search_page.dart
+@@ -4,6 +4,7 @@ import 'package:simple_live_app/app/app_style.dart';
+ import 'package:simple_live_app/app/sites.dart';
+ import 'package:simple_live_app/modules/search/search_controller.dart';
+ import 'package:simple_live_app/modules/search/search_list_view.dart';
++import 'package:simple_live_app/modules/search/douyin/douyin_search_view.dart';
+ 
+ class SearchPage extends GetView<AppSearchController> {
+   const SearchPage({Key? key}) : super(key: key);
+@@ -91,15 +92,9 @@ class SearchPage extends GetView<AppSearchController> {
+         physics: const NeverScrollableScrollPhysics(),
+         controller: controller.tabController,
+         children: Sites.supportSites
+-            .map((e) => SearchListView(
+-                      e.id,
+-                    )
+-                // (e) => e.id == Constant.kDouyin
+-                //     ? const DouyinSearchView()
+-                //     : SearchListView(
+-                //         e.id,
+-                //       ),
+-                )
++            .map((e) => AppSearchController.usesWebSearch(e)
++                ? const DouyinSearchView()
++                : SearchListView(e.id))
+             .toList(),
+       ),
+     );
+diff --git a/simple_live_app/test/douyin_search_test.dart b/simple_live_app/test/douyin_search_test.dart
+new file mode 100644
+index 0000000..d6d1bfd
+--- /dev/null
++++ b/simple_live_app/test/douyin_search_test.dart
+@@ -0,0 +1,76 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:simple_live_app/modules/search/douyin/douyin_search_controller.dart';
++import 'package:simple_live_app/modules/search/douyin/douyin_search_results.dart';
++import 'package:simple_live_app/app/sites.dart';
++import 'package:simple_live_core/simple_live_core.dart';
++
++void main() {
++  Map room(String id) => {'lives': {'rawdata': {
++    'owner': {'web_rid': id, 'nickname': '主播'},
++    'title': '游戏直播', 'cover': {'url_list': ['https://example.com/cover.jpg']},
++    'stats': {'total_user': 123},
++  }}};
++
++  test('website responses become native room cards with stable IDs', () {
++    final result = DouyinSearchResults.parse({'status_code': 0,
++      'has_more': 1, 'data': [room('123'), room('123'), room('456'), {'ad': true}]});
++    expect(result.items.map((item) => item.roomId), ['123', '456']);
++    expect(result.items.first.title, '游戏直播');
++    expect(result.items.first.online, 123);
++    expect(result.hasMore, isTrue);
++  });
++
++  test('empty results differ from verification and malformed responses', () {
++    expect(DouyinSearchResults.parse({'status_code': 0, 'data': [],
++      'has_more': 0}).items, isEmpty);
++    for (final data in [
++      {'status_code': 2483, 'data': []},
++      {'status_code': 0, 'data': [], 'search_nil_info': {'search_nil_type': 'verify_check'}},
++      {'status_code': 0, 'data': [room('invalid')]},
++      {'status_code': 0, 'data': {}},
++    ]) {
++      expect(() => DouyinSearchResults.parse(data), throwsFormatException);
++    }
++  });
++
++  test('native result updates reject old searches and deduplicate pages', () async {
++    final controller = DouyinSearchController(Site(id: 'douyin',
++      liveSite: DouyinSite(), logo: '', name: '抖音'));
++    controller.keyword = 'NBA';
++    await controller.reloadWebView(force: true);
++    Map payload(int offset, List<Map> rooms, {String keyword = 'NBA', String? generation}) => {
++      'url': 'https://www.douyin.com/aweme/v1/web/live/search/?keyword=$keyword&offset=$offset',
++      'generation': generation ?? '${controller.generation}',
++      'data': {'status_code': 0, 'data': rooms, 'has_more': offset == 0 ? 1 : 0},
++    };
++    controller.acceptResults(payload(0, [room('999')], generation: '0'));
++    controller.acceptResults(payload(0, [room('999')], keyword: 'other'));
++    expect(controller.list, isEmpty);
++    controller.acceptResults(payload(0, [room('123')], keyword: 'nba'));
++    controller.acceptResults(payload(0, [room('999')]));
++    controller.acceptResults(payload(10, [room('123'), room('456')]));
++    expect(controller.list.map((item) => item.roomId), ['123', '456']);
++    expect(controller.canLoadMore.value, isFalse);
++    await controller.reloadWebView(force: true);
++    controller.acceptResults(payload(0, [room('999')], generation: '1'));
++    expect(controller.list, isEmpty);
++    controller.onClose();
++  });
++
++  test('only HTTPS Douyin live room links open the native player', () {
++    expect(DouyinSearchController.roomIdFromUri(
++        Uri.parse('https://live.douyin.com/317454775493?from_search=true')),
++        '317454775493');
++    for (final url in [
++      'https://live.douyin.com/',
++      'https://live.douyin.com/search',
++      'https://live.douyin.com/123/456',
++      'https://live.douyin.com.evil.example/123',
++      'http://live.douyin.com/123',
++      'https://www.douyin.com/user/123',
++      'https://live.douyin.com/12345678901234567',
++    ]) {
++      expect(DouyinSearchController.roomIdFromUri(Uri.parse(url)), isNull);
++    }
++  });
++}
+diff --git a/simple_live_core/lib/src/common/douyin_category_parser.dart b/simple_live_core/lib/src/common/douyin_category_parser.dart
+new file mode 100644
+index 0000000..5cfe71d
+--- /dev/null
++++ b/simple_live_core/lib/src/common/douyin_category_parser.dart
+@@ -0,0 +1,47 @@
++import 'dart:convert';
++
++List<dynamic> parseDouyinCategories(String html) {
++  final chunks = StringBuffer();
++  final scripts = RegExp(
++    r'self\.__(?:pace|next)_f\.push\((.*?)\)</script>',
++    dotAll: true,
++  );
++  for (final match in scripts.allMatches(html)) {
++    try {
++      final chunk = jsonDecode(match.group(1)!);
++      if (chunk is List && chunk.length > 1 && chunk[1] is String) {
++        chunks.write(chunk[1]);
++      }
++    } on FormatException {
++      continue;
++    }
++  }
++  // Decode the streamed component records before looking for category props.
++  for (final line in const LineSplitter().convert(chunks.toString())) {
++    final separator = line.indexOf(':');
++    if (separator < 0) continue;
++    try {
++      final categories = _findCategories(jsonDecode(line.substring(separator + 1)));
++      if (categories != null && categories.isNotEmpty) return categories;
++    } on FormatException {
++      continue;
++    }
++  }
++  throw const FormatException('Douyin category data was not found');
++}
++
++List<dynamic>? _findCategories(dynamic value) {
++  if (value is Map) {
++    if (value['categoryData'] is List) return value['categoryData'] as List;
++    for (final child in value.values) {
++      final result = _findCategories(child);
++      if (result != null) return result;
++    }
++  } else if (value is List) {
++    for (final child in value) {
++      final result = _findCategories(child);
++      if (result != null) return result;
++    }
++  }
++  return null;
++}
+diff --git a/simple_live_core/lib/src/common/douyin_room_parser.dart b/simple_live_core/lib/src/common/douyin_room_parser.dart
+new file mode 100644
+index 0000000..2ae1ef7
+--- /dev/null
++++ b/simple_live_core/lib/src/common/douyin_room_parser.dart
+@@ -0,0 +1,65 @@
++import 'dart:convert';
++
++// Reassemble React's split records before skipping empty room placeholders.
++Map parseDouyinRoom(String html, String webRid) {
++  final buffer = StringBuffer();
++  for (final m in RegExp(r'self\.__(?:pace|next)_f\.push\((.*?)\)\s*;?\s*</script>',
++      dotAll: true).allMatches(html)) {
++    try {
++      final chunk = jsonDecode(m[1]!);
++      if (chunk is List && chunk.length > 1 && chunk[1] is String) {
++        buffer.write(chunk[1]);
++      }
++    } on FormatException {
++      continue;
++    }
++  }
++  final text = buffer.toString();
++  for (final match in RegExp(r'"roomStore"\s*:\s*\{').allMatches(text)) {
++    final store = _object(text, match.end - 1);
++    final info = store?['roomInfo'];
++    if (info is! Map || info['room'] is! Map) continue;
++    final room = info['room'] as Map;
++    final rid = info['web_rid'] ?? room['owner']?['web_rid'];
++    if (rid != null && '$rid'.isNotEmpty && '$rid' != webRid) continue;
++    if (room['status'] == null || room['id_str'] == null) continue;
++    final pull = room['stream_url']?['live_core_sdk_data']?['pull_data'];
++    if (pull is Map) {
++      final ref = pull['stream_data'];
++      if (ref is String && RegExp(r'^\$[a-fA-F0-9]+$').hasMatch(ref)) {
++        final record = RegExp(r'(?:^|\n)' + ref.substring(1) + r':T[0-9a-fA-F]+,')
++            .firstMatch(text);
++        if (record != null) {
++          final data = _object(text, record.end);
++          if (data?['data'] is Map) pull['stream_data'] = jsonEncode(data);
++        }
++      }
++    }
++    return info;
++  }
++  throw const FormatException('未找到匹配的抖音直播间数据');
++}
++
++// Text records and component records may share a line. Ignore quoted braces.
++Map? _object(String text, int start) {
++  if (start >= text.length || text[start] != '{') return null;
++  var depth = 0;
++  var quoted = false;
++  for (var i = start; i < text.length; i++) {
++    final c = text.codeUnitAt(i);
++    if (quoted && c == 92) {
++      i++;
++    } else if (c == 34) {
++      quoted = !quoted;
++    } else if (!quoted && c == 123) {
++      depth++;
++    } else if (!quoted && c == 125 && --depth == 0) {
++      try {
++        return jsonDecode(text.substring(start, i + 1)) as Map;
++      } on FormatException {
++        return null;
++      }
++    }
++  }
++  return null;
++}
+diff --git a/simple_live_core/lib/src/douyin_site.dart b/simple_live_core/lib/src/douyin_site.dart
+index 9c1fc82..d242745 100644
+--- a/simple_live_core/lib/src/douyin_site.dart
++++ b/simple_live_core/lib/src/douyin_site.dart
+@@ -1,8 +1,10 @@
+ import 'dart:convert';
++import 'package:simple_live_core/src/common/douyin_room_parser.dart';
+ import 'dart:math';
+ 
+ import 'package:simple_live_core/simple_live_core.dart';
+ import 'package:simple_live_core/src/common/convert_helper.dart';
++import 'package:simple_live_core/src/common/douyin_category_parser.dart';
+ import 'package:simple_live_core/src/common/http_client.dart';
+ import 'package:simple_live_core/src/scripts/douyin_sign.dart';
+ 
+@@ -32,6 +34,9 @@ class DouyinSite implements LiveSite {
+   /// 用户设置的 cookie
+   String cookie = "";
+ 
++  final Map<String, String> _sessionCookies = {};
++  Future<void>? _sessionInitialization;
++
+   void _logDebug(String msg) {
+     // 同时使用 print 和 CoreLog 确保日志输出
+     print("[Douyin] $msg");
+@@ -45,27 +50,66 @@ class DouyinSite implements LiveSite {
+   };
+ 
+   Future<Map<String, dynamic>> getRequestHeaders() async {
++    if (cookie.isEmpty && _sessionCookies.isEmpty) {
++      await (_sessionInitialization ??= _initializeSession());
++    }
++    return {
++      ...headers,
++      "cookie": cookie.isNotEmpty
++          ? cookie
++          : _sessionCookies.entries
++              .map((entry) => '${entry.key}=${entry.value}')
++              .join('; '),
++    };
++  }
++
++  Future<void> _initializeSession() async {
+     try {
+-      // 如果用户已设置 cookie，直接使用用户的 cookie
+-      if (cookie.isNotEmpty) {
+-        headers["cookie"] = cookie;
+-        return headers;
++      // HEAD can return 404 while still issuing a valid visitor cookie.
++      final response = await HttpClient.instance.head(
++        '$kDefaultReferer/',
++        header: Map<String, dynamic>.from(headers),
++      );
++      for (final value in response.headers['set-cookie'] ?? <String>[]) {
++        final pair = value.split(';').first;
++        final separator = pair.indexOf('=');
++        if (separator > 0) {
++          _sessionCookies[pair.substring(0, separator).trim()] =
++              pair.substring(separator + 1);
++        }
+       }
+-
+-      // 使用默认的 ttwid cookie（只需要 ttwid 即可获取所有画质）
+-      headers["cookie"] = kDefaultCookie;
+-      return headers;
+-    } catch (e) {
+-      CoreLog.error(e);
+-      if (!(headers["cookie"]?.toString().isNotEmpty ?? false)) {
+-        headers["cookie"] = kDefaultCookie;
++      final token = response.headers.value('x-ms-token');
++      if (token != null && token.isNotEmpty) {
++        _sessionCookies['msToken'] = token;
++      }
++      if (!_sessionCookies.containsKey('ttwid')) {
++        throw Exception('Douyin did not issue a visitor cookie');
+       }
+-      return headers;
++    } catch (_) {
++      _sessionCookies.clear();
++      _sessionInitialization = null;
++      throw Exception('抖音访客会话初始化失败，请稍后重试或配置自己的 ttwid');
++    }
++  }
++
++  Future<T> _withSessionRetry<T>(Future<T> Function() request) async {
++    try {
++      return await request();
++    } catch (_) {
++      if (cookie.isNotEmpty) rethrow;
++      _sessionCookies.clear();
++      _sessionInitialization = null;
++      await Future<void>.delayed(const Duration(milliseconds: 300));
++      return await request();
+     }
+   }
+ 
+   @override
+   Future<List<LiveCategory>> getCategores() async {
++    return _withSessionRetry(_getCategories);
++  }
++
++  Future<List<LiveCategory>> _getCategories() async {
+     List<LiveCategory> categories = [];
+     var result = await HttpClient.instance.getText(
+       "https://live.douyin.com/",
+@@ -73,20 +117,7 @@ class DouyinSite implements LiveSite {
+       header: await getRequestHeaders(),
+     );
+ 
+-    var renderData =
+-        RegExp(
+-          r'\{\\"pathname\\":\\"\/\\",\\"categoryData.*?\]\\n',
+-        ).firstMatch(result)?.group(0) ??
+-        "";
+-    var renderDataJson = json.decode(
+-      renderData
+-          .trim()
+-          .replaceAll('\\"', '"')
+-          .replaceAll(r"\\", r"\")
+-          .replaceAll(']\\n', ""),
+-    );
+-
+-    for (var item in renderDataJson["categoryData"]) {
++    for (var item in parseDouyinCategories(result)) {
+       List<LiveSubCategory> subs = [];
+       var id = '${item["partition"]["id_str"]},${item["partition"]["type"]}';
+       for (var subItem in item["sub_partition"]) {
+@@ -122,6 +153,11 @@ class DouyinSite implements LiveSite {
+   Future<LiveCategoryResult> getCategoryRooms(
+     LiveSubCategory category, {
+     int page = 1,
++  }) => _withSessionRetry(() => _getCategoryRooms(category, page: page));
++
++  Future<LiveCategoryResult> _getCategoryRooms(
++    LiveSubCategory category, {
++    int page = 1,
+   }) async {
+     var ids = category.id.split(',');
+     var partitionId = ids[0];
+@@ -182,6 +218,10 @@ class DouyinSite implements LiveSite {
+ 
+   @override
+   Future<LiveCategoryResult> getRecommendRooms({int page = 1}) async {
++    return _withSessionRetry(() => _getRecommendRooms(page: page));
++  }
++
++  Future<LiveCategoryResult> _getRecommendRooms({int page = 1}) async {
+     String serverUrl =
+         "https://live.douyin.com/webcast/web/partition/detail/room/v2/";
+     var uri = Uri.parse(serverUrl).replace(
+@@ -310,12 +350,19 @@ class DouyinSite implements LiveSite {
+   /// - 返回直播间信息
+   Future<LiveRoomDetail> getRoomDetailByWebRid(String webRid) async {
+     try {
+-      var result = await _getRoomDetailByWebRidApi(webRid);
+-      return result;
+-    } catch (e) {
+-      CoreLog.error(e);
++      final result = await _getRoomDetailByWebRidApi(webRid);
++      if (!result.status || (await getPlayQualites(detail: result)).isNotEmpty) {
++        return result;
++      }
++    } catch (_) {
++      // The API may return a challenge or an incomplete room.
++    }
++    try {
++      return await _getRoomDetailByWebRidHtml(webRid);
++    } catch (_) {
++      await Future<void>.delayed(const Duration(milliseconds: 650));
++      return _getRoomDetailByWebRidApi(webRid);
+     }
+-    return await _getRoomDetailByWebRidHtml(webRid);
+   }
+ 
+   /// 通过WebRid访问直播间API，从API中获取直播间信息
+@@ -325,6 +372,9 @@ class DouyinSite implements LiveSite {
+     // 读取房间信息
+     var data = await _getRoomDataByApi(webRid);
+ 
++    if (data["data"] is! List || (data["data"] as List).isEmpty) {
++      throw const FormatException('抖音未返回房间信息');
++    }
+     var roomData = data["data"][0];
+     var userData = data["user"];
+     var roomId = roomData["id_str"].toString();
+@@ -371,14 +421,12 @@ class DouyinSite implements LiveSite {
+   /// - [webRid] 直播间RID
+   /// - 返回直播间信息
+   Future<LiveRoomDetail> _getRoomDetailByWebRidHtml(String webRid) async {
+-    var roomData = await _getRoomDataByHtml(webRid);
+-    var roomId = roomData["roomStore"]["roomInfo"]["room"]["id_str"].toString();
+-    var userUniqueId = roomData["userStore"]["odin"]["user_unique_id"]
+-        .toString();
+-
+-    var room = roomData["roomStore"]["roomInfo"]["room"];
+-    var owner = room["owner"];
+-    var anchor = roomData["roomStore"]["roomInfo"]["anchor"];
++    final info = await _getRoomDataByHtml(webRid);
++    final room = info["room"];
++    final roomId = room["id_str"].toString();
++    final userUniqueId = generateRandomNumber(12).toString();
++    final owner = room["owner"];
++    final anchor = info["anchor"] ?? owner;
+     var roomStatus = (asT<int?>(room["status"]) ?? 0) == 2;
+ 
+     // 主要是为了获取cookie,用于弹幕websocket连接
+@@ -411,18 +459,6 @@ class DouyinSite implements LiveSite {
+     );
+   }
+ 
+-  /// 读取用户的唯一ID
+-  /// - [webRid] 直播间RID
+-  // ignore: unused_element
+-  Future<String> _getUserUniqueId(String webRid) async {
+-    try {
+-      var webInfo = await _getRoomDataByHtml(webRid);
+-      return webInfo["userStore"]["odin"]["user_unique_id"].toString();
+-    } catch (e) {
+-      return generateRandomNumber(12).toString();
+-    }
+-  }
+-
+   /// 进入直播间前需要先获取cookie
+   /// - [webRid] 直播间RID
+   Future<String> _getWebCookie(String webRid) async {
+@@ -461,18 +497,7 @@ class DouyinSite implements LiveSite {
+       },
+     );
+ 
+-    var renderData =
+-        RegExp(
+-          r'\{\\"state\\":\{\\"appStore.*?\]\\n',
+-        ).firstMatch(result)?.group(0) ??
+-        "";
+-    var str = renderData
+-        .trim()
+-        .replaceAll('\\"', '"')
+-        .replaceAll(r"\\", r"\")
+-        .replaceAll(']\\n', "");
+-    var renderDataJson = json.decode(str);
+-    return renderDataJson["state"];
++    return parseDouyinRoom(result, webRid);
+   }
+ 
+   /// 通过webRid获取直播间Web信息
+@@ -514,6 +539,7 @@ class DouyinSite implements LiveSite {
+       throw Exception("抖音接口返回格式异常");
+     }
+ 
++    if (result["data"] is! Map) throw const FormatException('房间信息为空');
+     return result["data"];
+   }
+ 
+@@ -634,13 +660,21 @@ class DouyinSite implements LiveSite {
+     required LivePlayQuality quality,
+   }) async {
+     // 返回列表的副本，防止外部 clear() 影响原始数据
+-    return LivePlayUrl(urls: List<String>.from(quality.data));
++    return LivePlayUrl(
++      urls: List<String>.from(quality.data),
++      headers: {'Referer': kDefaultReferer + '/', 'User-Agent': kDefaultUserAgent},
++    );
+   }
+ 
+   @override
+   Future<LiveSearchRoomResult> searchRooms(
+     String keyword, {
+     int page = 1,
++  }) => _withSessionRetry(() => _searchRooms(keyword, page: page));
++
++  Future<LiveSearchRoomResult> _searchRooms(
++    String keyword, {
++    int page = 1,
+   }) async {
+     String serverUrl = "https://www.douyin.com/aweme/v1/web/live/search/";
+     var uri = Uri.parse(serverUrl).replace(
+@@ -682,22 +716,8 @@ class DouyinSite implements LiveSite {
+         "webid": "7382872326016435738",
+       },
+     );
+-    //var requlestUrl = await getAbogusUrl(uri.toString());
+-    var requlestUrl = uri.toString();
+-    var headResp = await HttpClient.instance.head(
+-      'https://live.douyin.com',
+-      header: headers,
+-    );
+-    var dyCookie = "";
+-    headResp.headers["set-cookie"]?.forEach((element) {
+-      var cookie = element.split(";")[0];
+-      if (cookie.contains("ttwid")) {
+-        dyCookie += "$cookie;";
+-      }
+-      if (cookie.contains("__ac_nonce")) {
+-        dyCookie += "$cookie;";
+-      }
+-    });
++    final requestHeaders = await getRequestHeaders();
++    var requlestUrl = DouyinSign.getAbogusUrl(uri.toString(), kDefaultUserAgent);
+ 
+     var result = await HttpClient.instance.getJson(
+       requlestUrl,
+@@ -706,7 +726,7 @@ class DouyinSite implements LiveSite {
+         "Authority": 'www.douyin.com',
+         'accept': 'application/json, text/plain, */*',
+         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+-        'cookie': dyCookie,
++        'cookie': requestHeaders['cookie'],
+         'priority': 'u=1, i',
+         'referer':
+             'https://www.douyin.com/search/${Uri.encodeComponent(keyword)}?type=live',
+@@ -723,6 +743,16 @@ class DouyinSite implements LiveSite {
+     if (result == "" || result == 'blocked') {
+       throw Exception("抖音直播搜索被限制，请稍后再试");
+     }
++    if (result is Map && result['status_code'] == 2483) {
++      throw Exception("抖音要求登录后搜索，请在账号管理配置完整的抖音登录 Cookie");
++    }
++    if (result is Map && result['search_nil_info'] is Map &&
++        result['search_nil_info']['search_nil_type'] == 'verify_check') {
++      throw Exception('抖音要求安全验证，请使用官网搜索并完成验证后重试');
++    }
++    if (result is! Map || result['data'] is! List) {
++      throw Exception("抖音直播搜索返回异常，请稍后再试");
++    }
+     var items = <LiveRoomItem>[];
+     for (var item in result["data"] ?? []) {
+       var itemData = json.decode(item["lives"]["rawdata"].toString());
+diff --git a/simple_live_core/test/douyin_session_test.dart b/simple_live_core/test/douyin_session_test.dart
+new file mode 100644
+index 0000000..3a4db42
+--- /dev/null
++++ b/simple_live_core/test/douyin_session_test.dart
+@@ -0,0 +1,128 @@
++import 'dart:convert';
++import 'package:simple_live_core/src/common/douyin_room_parser.dart';
++
++import 'package:dio/dio.dart';
++import 'package:simple_live_core/simple_live_core.dart';
++import 'package:simple_live_core/src/common/douyin_category_parser.dart';
++import 'package:simple_live_core/src/common/http_client.dart';
++import 'package:test/test.dart';
++
++void main() {
++  test('room parser skips placeholders and resolves split stream records', () {
++    final room = {
++      'id_str': '987',
++      'status': 2,
++      'title': 'a "} quoted brace',
++      'stream_url': {'live_core_sdk_data': {'pull_data': {'stream_data': r'$13'}}},
++    };
++    final data = jsonEncode({'data': {'origin': {'main': {'flv': 'https://example.org/live.flv'}}}});
++    final record = '2:{"roomStore":{"roomInfo":{}}}\n13:T' +
++        data.length.toRadixString(16) + ',' + data +
++        jsonEncode({'roomStore': {'roomInfo': {'web_rid': '123', 'room': room}}});
++    final split = record.indexOf('id_str');
++    final html = [record.substring(0, split), record.substring(split)]
++        .map((part) => '<script>self.__pace_f.push(' + jsonEncode([1, part]) + ')</script>')
++        .join();
++    final result = parseDouyinRoom(html, '123')['room'];
++    expect(result['title'], room['title']);
++    expect(result['stream_url']['live_core_sdk_data']['pull_data']['stream_data'], data);
++    expect(() => parseDouyinRoom(html, '456'), throwsFormatException);
++  });
++
++  test('categories are decoded without trailing React component data', () {
++    final category = {
++      'partition': {'id_str': '102', 'type': 4, 'title': 'Music "live"'},
++      'sub_partition': [],
++    };
++    final record = '2:${jsonEncode([
++      r'$',
++      'component',
++      null,
++      {
++        'children': [
++          {'pathname': '/', 'categoryData': [category]},
++          [r'$', 'another-component', null, {'children': r'$undefined'}],
++        ],
++      },
++    ])}\n';
++    final split = record.length ~/ 2;
++    for (final stream in ['pace', 'next']) {
++      final html = '<script>self.__${stream}_f.push(${jsonEncode([1, record.substring(0, split)])})</script>'
++          '<script>self.__${stream}_f.push(${jsonEncode([1, record.substring(split)])})</script>';
++      expect(parseDouyinCategories(html), [category]);
++    }
++    expect(() => parseDouyinCategories('<html>unavailable</html>'),
++        throwsFormatException);
++  });
++
++  late Dio originalClient;
++  late Dio client;
++  var requests = 0;
++
++  setUp(() {
++    originalClient = HttpClient.instance.dio;
++    client = Dio();
++    HttpClient.instance.dio = client;
++    requests = 0;
++    client.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
++      requests++;
++      handler.resolve(Response(
++        requestOptions: options,
++        statusCode: 404,
++        headers: Headers.fromMap({
++          'set-cookie': [
++            'ttwid=fresh-visitor; Path=/; HttpOnly',
++            'UIFID=visitor-id; Path=/',
++          ],
++          'x-ms-token': ['visitor-token'],
++        }),
++      ));
++    }));
++  });
++
++  tearDown(() {
++    HttpClient.instance.dio = originalClient;
++    client.close(force: true);
++  });
++
++  test('concurrent requests share initialization and isolated headers', () async {
++    final site = DouyinSite();
++    final results = await Future.wait([
++      site.getRequestHeaders(),
++      site.getRequestHeaders(),
++    ]);
++    expect(requests, 1);
++    expect(results.first['cookie'], contains('ttwid=fresh-visitor'));
++    expect(results.first['cookie'], contains('msToken=visitor-token'));
++    expect(results.first['cookie'], isNot(contains('HttpOnly')));
++    results.first['Referer'] = 'https://live.douyin.com/12345';
++    expect(results.last['Referer'], DouyinSite.kDefaultReferer);
++    expect((await site.getRequestHeaders())['Referer'],
++        DouyinSite.kDefaultReferer);
++    expect(requests, 1);
++  });
++
++  test('custom cookie is preserved without requesting a visitor session', () async {
++    final site = DouyinSite()..cookie = 'ttwid=custom-visitor';
++    expect((await site.getRequestHeaders())['cookie'], 'ttwid=custom-visitor');
++    expect(requests, 0);
++  });
++
++  test('failed initialization can be retried', () async {
++    client.interceptors.clear();
++    client.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
++      requests++;
++      handler.resolve(Response(
++        requestOptions: options,
++        statusCode: 200,
++        headers: Headers.fromMap({
++          if (requests > 1) 'set-cookie': ['ttwid=new-visitor; Path=/'],
++        }),
++      ));
++    }));
++    final site = DouyinSite();
++    await expectLater(site.getRequestHeaders(), throwsException);
++    expect((await site.getRequestHeaders())['cookie'], 'ttwid=new-visitor');
++    expect(requests, 2);
++  });
++}
