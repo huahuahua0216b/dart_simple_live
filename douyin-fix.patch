@@ -1,5 +1,5 @@
 diff --git a/simple_live_app/lib/modules/live_room/live_room_controller.dart b/simple_live_app/lib/modules/live_room/live_room_controller.dart
-index bf689b5..e247f8f 100644
+index bf689b5..e626901 100644
 --- a/simple_live_app/lib/modules/live_room/live_room_controller.dart
 +++ b/simple_live_app/lib/modules/live_room/live_room_controller.dart
 @@ -101,7 +101,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
@@ -99,7 +99,7 @@ index bf689b5..e247f8f 100644
      if (playUrl.urls.isEmpty) {
        SmartDialog.showToast("无法读取播放地址");
        return;
-@@ -406,16 +430,80 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -406,16 +430,84 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
      currentLineInfo.value = "线路${currentLineIndex + 1}";
      //重置错误次数
      mediaErrorRetryCount = 0;
@@ -132,15 +132,19 @@ index bf689b5..e247f8f 100644
 +    final url = playUrls[currentLineIndex];
 +    currentLineInfo.value = '线路${currentLineIndex + 1}';
 +    var idle = 0;
++    var started = false;
 +    var position = Duration.zero;
 +    _watchdog = Timer.periodic(const Duration(seconds: 1), (_) {
 +      if (version != _playVersion || isClosed) return;
 +      final state = player.state;
++      if (state.position != position && state.position > Duration.zero) {
++        started = true;
++      }
 +      if (state.position != position || isBackground ||
 +          (!state.playing && !state.buffering && !state.completed)) {
 +        position = state.position;
 +        idle = 0;
-+      } else if (++idle >= 15) {
++      } else if (++idle >= (started ? 18 : 45)) {
 +        _nextStream();
 +      }
 +    });
@@ -151,7 +155,7 @@ index bf689b5..e247f8f 100644
 +        AppSettingsController.instance.playerForceHttps.value
 +            ? url.replaceFirst(RegExp('^http://'), 'https://') : url,
 +        httpHeaders: playHeaders,
-+      )).timeout(const Duration(seconds: 16));
++      )).timeout(const Duration(seconds: 46));
 +    } catch (_) {
 +      if (version == _playVersion && !isClosed) _nextStream();
 +    }
@@ -181,7 +185,7 @@ index bf689b5..e247f8f 100644
    void initPlaylist() async {
      currentLineInfo.value = "线路${currentLineIndex + 1}";
      errorMsg.value = "";
-@@ -443,6 +531,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -443,6 +535,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
  
    @override
    void mediaEnd() async {
@@ -192,7 +196,7 @@ index bf689b5..e247f8f 100644
      super.mediaEnd();
      if (mediaErrorRetryCount < 2) {
        Log.d("播放结束，尝试第${mediaErrorRetryCount + 1}次刷新");
-@@ -470,6 +562,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -470,6 +566,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
    int mediaErrorRetryCount = 0;
    @override
    void mediaError(String error) async {
@@ -203,7 +207,7 @@ index bf689b5..e247f8f 100644
      super.mediaEnd();
      if (mediaErrorRetryCount < 2) {
        Log.d("播放失败，尝试第${mediaErrorRetryCount + 1}次刷新");
-@@ -974,6 +1070,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -974,6 +1074,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
        return;
      }
  
@@ -212,7 +216,7 @@ index bf689b5..e247f8f 100644
      rxSite.value = site;
      rxRoomId.value = roomId;
  
-@@ -999,7 +1097,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -999,7 +1101,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
  错误信息：
  ${error?.toString()}
  ----------------
@@ -221,7 +225,7 @@ index bf689b5..e247f8f 100644
      SmartDialog.showToast("已复制错误信息");
    }
  
-@@ -1053,6 +1151,8 @@ ${error?.stackTrace}''');
+@@ -1053,6 +1155,8 @@ ${error?.stackTrace}''');
  
    @override
    void onClose() {
@@ -230,6 +234,21 @@ index bf689b5..e247f8f 100644
      WidgetsBinding.instance.removeObserver(this);
      scrollController.removeListener(scrollListener);
      autoExitTimer?.cancel();
+diff --git a/simple_live_app/lib/modules/live_room/player/player_controller.dart b/simple_live_app/lib/modules/live_room/player/player_controller.dart
+index a7aa915..6e11c80 100644
+--- a/simple_live_app/lib/modules/live_room/player/player_controller.dart
++++ b/simple_live_app/lib/modules/live_room/player/player_controller.dart
+@@ -39,6 +39,10 @@ mixin PlayerMixin {
+   /// 初始化播放器并设置 ao 参数
+   Future<void> initializePlayer() async {
+     var pp = player.platform as NativePlayer;
++    // macOS live CDN connections can take longer than media_kit's 5s default.
++    if (Platform.isMacOS) {
++      await pp.setProperty('network-timeout', '35');
++    }
+     // 设置音频输出驱动
+     if (AppSettingsController.instance.customPlayerOutput.value) {
+       if (player.platform is NativePlayer) {
 diff --git a/simple_live_app/lib/modules/mine/account/account_controller.dart b/simple_live_app/lib/modules/mine/account/account_controller.dart
 index 31fbeea..ce598a0 100644
 --- a/simple_live_app/lib/modules/mine/account/account_controller.dart
