@@ -2,10 +2,15 @@ name: build-macos-only
 
 on:
   workflow_dispatch:
+    inputs:
+      tests_only:
+        description: Run tests on Linux without packaging
+        type: boolean
+        default: false
 
 jobs:
   build-macos:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.tests_only && 'ubuntu-latest' || 'macos-15' }}
     defaults:
       run:
         working-directory: source
@@ -31,6 +36,7 @@ jobs:
           cache: true
 
       - name: Enable macOS desktop
+        if: ${{ !inputs.tests_only }}
         run: flutter config --enable-macos-desktop
 
       - name: Pin connectivity_plus for GitHub macOS runner
@@ -48,20 +54,28 @@ jobs:
           dart test test/douyin_session_test.dart
 
       - name: Install appdmg
+        if: ${{ !inputs.tests_only }}
         run: npm install -g appdmg
 
       - name: Test Douyin search navigation
         working-directory: source/simple_live_app
         run: flutter test test/douyin_search_test.dart
 
+      - name: Analyze the live room controller
+        working-directory: source/simple_live_app
+        run: dart analyze --no-fatal-warnings lib/modules/live_room/live_room_controller.dart
+
       - name: Install flutter_distributor
+        if: ${{ !inputs.tests_only }}
         run: dart pub global activate flutter_distributor
 
       - name: Build macOS DMG and ZIP
+        if: ${{ !inputs.tests_only }}
         working-directory: source/simple_live_app
         run: flutter_distributor package --platform macos --targets dmg,zip --skip-clean
 
       - name: Upload macOS artifacts
+        if: ${{ !inputs.tests_only }}
         uses: actions/upload-artifact@v4
         with:
           name: simple-live-macos
