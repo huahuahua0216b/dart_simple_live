@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-macos:
-    runs-on: ${{ inputs.tests_only && 'ubuntu-latest' || 'macos-15' }}
+    runs-on: ${{ inputs.tests_only && 'ubuntu-latest' || 'macos-15-intel' }}
     defaults:
       run:
         working-directory: source
