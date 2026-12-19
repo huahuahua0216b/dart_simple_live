@@ -1183,7 +1183,7 @@ index 03ba186..1021322 100644
      );
 diff --git a/simple_live_app/lib/services/live_network.dart b/simple_live_app/lib/services/live_network.dart
 new file mode 100644
-index 0000000..10061f1
+index 0000000..b1140b2
 --- /dev/null
 +++ b/simple_live_app/lib/services/live_network.dart
 @@ -0,0 +1,219 @@
@@ -1399,7 +1399,7 @@ index 0000000..10061f1
 +      local = await response.detachSocket(writeHeaders: false);
 +      local.write('HTTP/1.1 200 Connection Established\r\n\r\n');
 +      await local.flush();
-+      await Future.any([remote.pipe(local), local.pipe(remote)]);
++      await Future.any([local.addStream(remote), remote.addStream(local)]);
 +    } finally {
 +      local?.destroy();
 +      remote.destroy();
