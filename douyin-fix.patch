@@ -1,3 +1,21 @@
+diff --git a/simple_live_app/lib/main.dart b/simple_live_app/lib/main.dart
+index cec7a63..27911da 100644
+--- a/simple_live_app/lib/main.dart
++++ b/simple_live_app/lib/main.dart
+@@ -1,4 +1,5 @@
+ import 'dart:async';
++import 'package:simple_live_app/services/live_network.dart';
+ import 'dart:io';
+ 
+ import 'package:flutter/foundation.dart';
+@@ -38,6 +39,7 @@ import 'package:dynamic_color/dynamic_color.dart';
+ 
+ void main() async {
+   WidgetsFlutterBinding.ensureInitialized();
++  await LiveNetwork.install();
+   await migrateData();
+   await initWindow();
+   MediaKit.ensureInitialized();
 diff --git a/simple_live_app/lib/modules/live_room/douyu_recovery.dart b/simple_live_app/lib/modules/live_room/douyu_recovery.dart
 new file mode 100644
 index 0000000..f930899
@@ -56,7 +74,7 @@ index 0000000..f930899
 +  return null;
 +}
 diff --git a/simple_live_app/lib/modules/live_room/live_room_controller.dart b/simple_live_app/lib/modules/live_room/live_room_controller.dart
-index bf689b5..07c6733 100644
+index bf689b5..fa81f8d 100644
 --- a/simple_live_app/lib/modules/live_room/live_room_controller.dart
 +++ b/simple_live_app/lib/modules/live_room/live_room_controller.dart
 @@ -1,4 +1,5 @@
@@ -223,7 +241,7 @@ index bf689b5..07c6733 100644
 +      }
 +    });
 +    try {
-+      await initializePlayer();
++      await initializePlayer(url);
 +      if (version != _playVersion || isClosed) return;
 +      await player.open(Media(
 +        AppSettingsController.instance.playerForceHttps.value
@@ -305,6 +323,15 @@ index bf689b5..07c6733 100644
    void initPlaylist() async {
      currentLineInfo.value = "线路${currentLineIndex + 1}";
      errorMsg.value = "";
+@@ -429,7 +579,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+     }).toList();
+ 
+     // 初始化播放器并设置 ao 参数
+-    await initializePlayer();
++    await initializePlayer(playUrls.first);
+ 
+     await player.open(Playlist(mediaList));
+   }
 @@ -443,6 +593,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
  
    @override
@@ -355,16 +382,32 @@ index bf689b5..07c6733 100644
      scrollController.removeListener(scrollListener);
      autoExitTimer?.cancel();
 diff --git a/simple_live_app/lib/modules/live_room/player/player_controller.dart b/simple_live_app/lib/modules/live_room/player/player_controller.dart
-index a7aa915..6e11c80 100644
+index a7aa915..9ee5fcb 100644
 --- a/simple_live_app/lib/modules/live_room/player/player_controller.dart
 +++ b/simple_live_app/lib/modules/live_room/player/player_controller.dart
-@@ -39,6 +39,10 @@ mixin PlayerMixin {
+@@ -1,3 +1,4 @@
++import 'package:simple_live_app/services/live_network.dart';
+ import 'dart:async';
+ import 'dart:io';
+ import 'package:auto_orientation_v2/auto_orientation_v2.dart';
+@@ -36,9 +37,20 @@ mixin PlayerMixin {
+     ),
+   );
+ 
++  bool _usingLiveProxy = false;
++
    /// 初始化播放器并设置 ao 参数
-   Future<void> initializePlayer() async {
+-  Future<void> initializePlayer() async {
++  Future<void> initializePlayer(String url) async {
      var pp = player.platform as NativePlayer;
 +    // macOS live CDN connections can take longer than media_kit's 5s default.
 +    if (Platform.isMacOS) {
 +      await pp.setProperty('network-timeout', '35');
++      final proxy = LiveNetwork.mediaProxy(url);
++      if (proxy != null || _usingLiveProxy) {
++        await pp.setProperty('http-proxy', proxy ?? '');
++        _usingLiveProxy = proxy != null;
++      }
 +    }
      // 设置音频输出驱动
      if (AppSettingsController.instance.customPlayerOutput.value) {
@@ -1138,12 +1181,237 @@ index 03ba186..1021322 100644
              .toList(),
        ),
      );
+diff --git a/simple_live_app/lib/services/live_network.dart b/simple_live_app/lib/services/live_network.dart
+new file mode 100644
+index 0000000..10061f1
+--- /dev/null
++++ b/simple_live_app/lib/services/live_network.dart
+@@ -0,0 +1,219 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++
++/// Only used on macOS networks that return synthetic 198.18.0.0/15 addresses.
++/// A local CONNECT endpoint lets Dart and libmpv use the same resolution
++/// without rewriting signed URLs, Host headers, TLS certificates or SNI.
++class LiveNetwork extends HttpOverrides {
++  static LiveNetwork? _active;
++  final HttpServer _server;
++  final HttpClient _http = HttpClient()
++    ..autoUncompress = false
++    ..connectionTimeout = const Duration(seconds: 8);
++  final _pending = <String, Future<List<InternetAddress>>>{};
++  final _cache = <String, ({DateTime until, List<InternetAddress> ips})>{};
++
++  LiveNetwork._(this._server);
++
++  static bool synthetic(InternetAddress ip) {
++    final bytes = ip.rawAddress;
++    return bytes.length == 4 && bytes[0] == 198 &&
++        (bytes[1] == 18 || bytes[1] == 19);
++  }
++
++  static bool supported(String host) {
++    const domains = [
++      'huya.com', 'huyacdn.com', 'msstatic.com',
++      'douyucdn.cn', 'douyucdn2.cn', 'douyucdn.com', 'douyucdn2.com',
++    ];
++    if (host == 'danmuproxy.douyu.com' || host == 'www.douyu.com') {
++      return true;
++    }
++    return host.length <= 253 &&
++        RegExp(r'^[a-z0-9-]+(\.[a-z0-9-]+)+$').hasMatch(host) &&
++        domains.any((domain) => host.endsWith('.$domain'));
++  }
++
++  static Future<void> install() async {
++    if (!Platform.isMacOS || _active != null || HttpOverrides.current != null) {
++      return;
++    }
++    try {
++      final ips = await InternetAddress.lookup('www.huya.com',
++          type: InternetAddressType.IPv4).timeout(const Duration(seconds: 2));
++      if (!ips.any(synthetic)) return;
++      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
++      final network = LiveNetwork._(server);
++      server.idleTimeout = const Duration(seconds: 15);
++      server.listen(network.handle, onError: (Object _) {});
++      HttpOverrides.global = network;
++      _active = network;
++    } catch (_) {
++      // A missing network or unavailable loopback must not prevent launch.
++    }
++  }
++
++  String get _address => '127.0.0.1:${_server.port}';
++
++  static String? mediaProxy(String url) {
++    final uri = Uri.tryParse(url);
++    final network = _active;
++    if (network == null || uri == null || !supported(uri.host)) return null;
++    return 'http://${network._address}';
++  }
++
++  @override
++  HttpClient createHttpClient(SecurityContext? context) {
++    final client = super.createHttpClient(context);
++    client.findProxy = (uri) => supported(uri.host)
++        ? 'PROXY $_address; DIRECT'
++        : HttpClient.findProxyFromEnvironment(uri);
++    return client;
++  }
++
++  // Only addresses from a validated HTTPS DNS response may be used as
++  // destinations. Never let a returned address point back to a local service.
++  static bool publicV4(InternetAddress ip) {
++    final b = ip.rawAddress;
++    if (b.length != 4 || b[0] == 0 || b[0] == 10 || b[0] == 127 ||
++        b[0] >= 224 || synthetic(ip)) return false;
++    if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false;
++    if (b[0] == 169 && b[1] == 254) return false;
++    if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;
++    if (b[0] == 192 && (b[1] == 168 || b[1] == 0)) return false;
++    if (b[0] == 198 && b[1] == 51 && b[2] == 100) return false;
++    if (b[0] == 203 && b[1] == 0 && b[2] == 113) return false;
++    return true;
++  }
++
++  Future<List<InternetAddress>> _lookup(String host) async {
++    final system = await InternetAddress.lookup(host, type: InternetAddressType.IPv4)
++        .timeout(const Duration(seconds: 3), onTimeout: () => <InternetAddress>[])
++        .catchError((Object _) => <InternetAddress>[]);
++    final real = system.where(publicV4).toList();
++    if (real.isNotEmpty) return real;
++    final request = await _http.getUrl(Uri.https('223.5.5.5', '/resolve',
++        {'name': host, 'type': 'A'}));
++    request.followRedirects = false;
++    request.headers.set('accept-encoding', 'identity');
++    final response = await request.close().timeout(const Duration(seconds: 5));
++    final body = await utf8.decoder.bind(response).join().timeout(
++        const Duration(seconds: 5));
++    if (response.statusCode != 200) throw const HttpException('DNS unavailable');
++    final data = jsonDecode(body);
++    if (data['Status'] != 0 || data['Answer'] is! List) {
++      throw const FormatException('Missing DNS answers');
++    }
++    final ips = <InternetAddress>[];
++    var ttl = 300;
++    for (final record in data['Answer']) {
++      if (record['type'] != 1) continue;
++      final ip = InternetAddress.tryParse(record['data'].toString());
++      if (ip == null || !publicV4(ip)) continue;
++      ips.add(ip);
++      final seconds = int.tryParse(record['TTL'].toString()) ?? 30;
++      if (seconds < ttl) ttl = seconds;
++    }
++    if (ips.isEmpty) throw const SocketException('No public address');
++    if (_cache.length >= 128) _cache.remove(_cache.keys.first);
++    _cache[host] = (until: DateTime.now().add(Duration(seconds: ttl)), ips: ips);
++    return ips;
++  }
++
++  Future<List<InternetAddress>> _resolve(String host) {
++    final hit = _cache[host];
++    if (hit != null && hit.until.isAfter(DateTime.now())) {
++      return Future.value(hit.ips);
++    }
++    return _pending.putIfAbsent(host, () =>
++        _lookup(host).whenComplete(() {
++          _pending.remove(host);
++        }));
++  }
++
++  static Uri? destination(String method, Uri target) {
++    final tls = method == 'CONNECT';
++    if (!tls && !const ['GET', 'HEAD', 'POST'].contains(method)) return null;
++    final uri = tls ? Uri.tryParse('https://$target') : target;
++    if (uri == null || !supported(uri.host) || uri.userInfo.isNotEmpty ||
++        uri.hasFragment || uri.scheme != (tls ? 'https' : 'http')) return null;
++    if (tls && (uri.path.isNotEmpty || uri.hasQuery)) return null;
++    if (uri.port != (tls ? 443 : 80) &&
++        !(tls && uri.host == 'danmuproxy.douyu.com' && uri.port == 8506)) {
++      return null;
++    }
++    return uri;
++  }
++
++  Future<void> handle(HttpRequest request) async {
++    final response = request.response;
++    try {
++      final uri = destination(request.method, request.uri);
++      if (uri == null || request.connectionInfo?.remoteAddress.isLoopback != true) {
++        response.statusCode = HttpStatus.forbidden;
++        return;
++      }
++      final ips = await _resolve(uri.host);
++      if (request.method == 'CONNECT') {
++        Socket? remote;
++        for (final ip in ips.take(3)) {
++          try {
++            remote = await Socket.connect(ip, uri.port,
++                timeout: const Duration(seconds: 4));
++            break;
++          } on SocketException {
++            continue;
++          }
++        }
++        if (remote == null) {
++          _cache.remove(uri.host);
++          throw const SocketException('Live endpoint unavailable');
++        }
++        await bridge(response, remote);
++      } else {
++        // Huya's token service and some FLV streams still use plain HTTP.
++        final out = await _http.openUrl(request.method, uri.replace(host: ips.first.address));
++        out.followRedirects = false;
++        out.headers.set('host', uri.host);
++        _copyHeaders(request.headers, out.headers);
++        await out.addStream(request);
++        final upstream = await out.close().timeout(const Duration(seconds: 15));
++        response.statusCode = upstream.statusCode;
++        _copyHeaders(upstream.headers, response.headers);
++        await response.addStream(upstream);
++      }
++    } catch (_) {
++      try {
++        response.statusCode = HttpStatus.badGateway;
++      } catch (_) {}
++    } finally {
++      try {
++        await response.close();
++      } catch (_) {}
++    }
++  }
++
++  static void _copyHeaders(HttpHeaders source, HttpHeaders dest) {
++    source.forEach((name, values) {
++      if (!const {'host', 'connection', 'transfer-encoding', 'keep-alive',
++        'proxy-authorization', 'proxy-connection', 'upgrade', 'te', 'trailer',
++      }.contains(name.toLowerCase())) {
++        dest.set(name, values);
++      }
++    });
++  }
++
++  static Future<void> bridge(HttpResponse response, Socket remote) async {
++    Socket? local;
++    try {
++      local = await response.detachSocket(writeHeaders: false);
++      local.write('HTTP/1.1 200 Connection Established\r\n\r\n');
++      await local.flush();
++      await Future.any([remote.pipe(local), local.pipe(remote)]);
++    } finally {
++      local?.destroy();
++      remote.destroy();
++    }
++  }
++}
 diff --git a/simple_live_app/test/douyin_search_test.dart b/simple_live_app/test/douyin_search_test.dart
 new file mode 100644
-index 0000000..74d3ad0
+index 0000000..849e1e7
 --- /dev/null
 +++ b/simple_live_app/test/douyin_search_test.dart
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,81 @@
 +import 'package:flutter_test/flutter_test.dart';
 +import 'package:simple_live_app/modules/search/douyin/douyin_search_controller.dart';
 +import 'package:simple_live_app/modules/search/douyin/douyin_search_results.dart';
@@ -1151,9 +1419,11 @@ index 0000000..74d3ad0
 +import 'package:simple_live_core/simple_live_core.dart';
 +
 +import 'douyu_recovery_test.dart' as douyu;
++import 'live_network_test.dart' as network;
 +
 +void main() {
 +  group('Douyu playback recovery', douyu.main);
++  group('Huya and Douyu network', network.main);
 +  Map room(String id) => {'lives': {'rawdata': {
 +    'owner': {'web_rid': id, 'nickname': '主播'},
 +    'title': '游戏直播', 'cover': {'url_list': ['https://example.com/cover.jpg']},
@@ -1289,6 +1559,79 @@ index 0000000..7607e23
 +        wait: (_) async { active = false; });
 +    expect(result, isNull);
 +    expect(site.calls, 1);
++  });
++}
+diff --git a/simple_live_app/test/live_network_test.dart b/simple_live_app/test/live_network_test.dart
+new file mode 100644
+index 0000000..af56f2a
+--- /dev/null
++++ b/simple_live_app/test/live_network_test.dart
+@@ -0,0 +1,67 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:flutter_test/flutter_test.dart';
++import 'package:simple_live_app/services/live_network.dart';
++
++void main() {
++  test('restricts fallback to the two sites and their allowed ports', () {
++    Uri? connect(String target) =>
++        LiveNetwork.destination('CONNECT', Uri.parse(target));
++    expect(connect('www.huya.com:443')?.host, 'www.huya.com');
++    expect(connect('rpic.douyucdn.cn:443')?.host, 'rpic.douyucdn.cn');
++    expect(connect('hw3a.douyucdn2.cn:443')?.port, 443);
++    expect(connect('danmuproxy.douyu.com:8506')?.port, 8506);
++    for (final name in ['www.huya.com:22', 'www.huya.com.invalid:443',
++      'example.com:443', 'live.douyin.com:443', 'evilhuya.com:443',
++      'www.huya.com:443/path', 'www.huya.com:8506']) {
++      expect(connect(name), isNull, reason: name);
++    }
++    expect(LiveNetwork.destination('POST', Uri.parse('http://wup.huya.com/')),
++        isNotNull);
++    expect(LiveNetwork.destination('GET', Uri.parse('http://127.0.0.1/')), isNull);
++    expect(LiveNetwork.destination('GET', Uri.parse('http://user@www.huya.com/')), isNull);
++  });
++
++  test('only synthetic addresses trigger fallback, local answers are rejected', () {
++    expect(LiveNetwork.synthetic(InternetAddress('198.19.255.1')), isTrue);
++    expect(LiveNetwork.synthetic(InternetAddress('198.20.0.1')), isFalse);
++    for (final ip in ['::1', '127.0.0.1', '0.0.0.0', '10.1.0.1',
++      '100.64.1.1', '192.168.1.1', '172.16.0.1', '169.254.169.254',
++      '198.18.0.3', '224.0.0.1']) {
++      expect(LiveNetwork.publicV4(InternetAddress(ip)), isFalse, reason: ip);
++    }
++    expect(LiveNetwork.publicV4(InternetAddress('223.5.5.5')), isTrue);
++  });
++
++  test('passes CONNECT bytes in both directions without touching TLS', () async {
++    final loopback = InternetAddress.loopbackIPv4;
++    final origin = await ServerSocket.bind(loopback, 0);
++    final server = await HttpServer.bind(loopback, 0);
++    addTearDown(() async {
++      await server.close(force: true);
++      await origin.close();
++    });
++    origin.listen((s) => s.listen((data) => s.add(data), onDone: s.destroy));
++    server.listen((r) async {
++      expect(LiveNetwork.destination(r.method, r.uri)?.host, 'www.huya.com');
++      await LiveNetwork.bridge(r.response, await Socket.connect(loopback, origin.port));
++    });
++    final socket = await Socket.connect(loopback, server.port);
++    addTearDown(socket.destroy);
++    final replies = socket.cast<List<int>>().transform(utf8.decoder)
++        .transform(const LineSplitter());
++    socket.write('CONNECT www.huya.com:443 HTTP/1.1\r\nHost: www.huya.com:443\r\n\r\n');
++    await socket.flush();
++    final lines = <String>[];
++    await for (final line in replies.timeout(const Duration(seconds: 5))) {
++      lines.add(line);
++      if (line.isEmpty) {
++        socket.write('payload\r\n');
++        await socket.flush();
++      }
++      if (line == 'payload') break;
++    }
++    expect(lines, ['HTTP/1.1 200 Connection Established', '', 'payload']);
 +  });
 +}
 diff --git a/simple_live_core/lib/src/common/douyin_category_parser.dart b/simple_live_core/lib/src/common/douyin_category_parser.dart
@@ -1789,6 +2132,107 @@ index 5ed6c6b..ee72a41 100644
    }
  
    //生成指定长度的16进制随机字符串
+diff --git a/simple_live_core/lib/src/huya_site.dart b/simple_live_core/lib/src/huya_site.dart
+index dc9e6b8..f810a06 100644
+--- a/simple_live_core/lib/src/huya_site.dart
++++ b/simple_live_core/lib/src/huya_site.dart
+@@ -89,21 +89,35 @@ class HuyaSite implements LiveSite {
+   }
+ 
+   @override
+-  Future<LiveCategoryResult> getCategoryRooms(LiveSubCategory category,
+-      {int page = 1}) async {
+-    var resultText = await HttpClient.instance.getJson(
++  Future<LiveCategoryResult> getCategoryRooms(
++    LiveSubCategory category, {
++    int page = 1,
++  }) =>
++      _getLiveList(page, gameId: category.id);
++
++  @override
++  Future<LiveCategoryResult> getRecommendRooms({int page = 1}) =>
++      _getLiveList(page);
++
++  Future<LiveCategoryResult> _getLiveList(int page, {String? gameId}) async {
++    final response = await HttpClient.instance.getJson(
+       "https://www.huya.com/cache.php",
+       queryParameters: {
+         "m": "LiveList",
+         "do": "getLiveListByPage",
+         "tagAll": 0,
+-        "gameId": category.id,
++        if (gameId != null) "gameId": gameId,
+         "page": page
+       },
+     );
+-    var result = json.decode(resultText);
++    // Huya can serve JSON as text/html, or Dio may already have decoded it.
++    final result = response is String ? jsonDecode(response) : response;
++    final data = result is Map ? result['data'] : null;
++    if (data is! Map || data['datas'] is! List) {
++      throw const FormatException('虎牙直播列表格式异常');
++    }
+     var items = <LiveRoomItem>[];
+-    for (var item in result["data"]["datas"]) {
++    for (var item in data['datas']) {
+       var cover = item["screenshot"].toString();
+       if (!cover.contains("?")) {
+         cover += "?x-oss-process=style/w338_h190&";
+@@ -122,8 +136,9 @@ class HuyaSite implements LiveSite {
+       );
+       items.add(roomItem);
+     }
+-    var hasMore = result["data"]["page"] < result["data"]["totalPage"];
+-    return LiveCategoryResult(hasMore: hasMore, items: items);
++    final current = int.tryParse(data['page'].toString()) ?? page;
++    final total = int.tryParse(data['totalPage'].toString()) ?? current;
++    return LiveCategoryResult(hasMore: current < total, items: items);
+   }
+ 
+   @override
+@@ -308,42 +323,6 @@ class HuyaSite implements LiveSite {
+     return resp.sFlvToken;
+   }
+ 
+-  @override
+-  Future<LiveCategoryResult> getRecommendRooms({int page = 1}) async {
+-    var resultText = await HttpClient.instance.getJson(
+-      "https://www.huya.com/cache.php",
+-      queryParameters: {
+-        "m": "LiveList",
+-        "do": "getLiveListByPage",
+-        "tagAll": 0,
+-        "page": page
+-      },
+-    );
+-    var result = json.decode(resultText);
+-    var items = <LiveRoomItem>[];
+-    for (var item in result["data"]["datas"]) {
+-      var cover = item["screenshot"].toString();
+-      if (!cover.contains("?")) {
+-        cover += "?x-oss-process=style/w338_h190&";
+-      }
+-      var title = item["introduction"]?.toString() ?? "";
+-      if (title.isEmpty) {
+-        title = item["roomName"]?.toString() ?? "";
+-      }
+-
+-      var roomItem = LiveRoomItem(
+-        roomId: item["profileRoom"].toString(),
+-        title: title,
+-        cover: cover,
+-        userName: item["nick"].toString(),
+-        online: int.tryParse(item["totalCount"].toString()) ?? 0,
+-      );
+-      items.add(roomItem);
+-    }
+-    var hasMore = result["data"]["page"] < result["data"]["totalPage"];
+-    return LiveCategoryResult(hasMore: hasMore, items: items);
+-  }
+-
+   @override
+   Future<LiveRoomDetail> getRoomDetail({required String roomId}) async {
+     var roomInfo = await _getRoomInfo(roomId);
 diff --git a/simple_live_core/test/douyin_session_test.dart b/simple_live_core/test/douyin_session_test.dart
 new file mode 100644
 index 0000000..3a4db42
