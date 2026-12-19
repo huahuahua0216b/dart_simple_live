@@ -1,8 +1,71 @@
+diff --git a/simple_live_app/lib/modules/live_room/douyu_recovery.dart b/simple_live_app/lib/modules/live_room/douyu_recovery.dart
+new file mode 100644
+index 0000000..f930899
+--- /dev/null
++++ b/simple_live_app/lib/modules/live_room/douyu_recovery.dart
+@@ -0,0 +1,51 @@
++import 'package:simple_live_core/simple_live_core.dart';
++
++typedef DouyuStream = ({
++  LiveRoomDetail room,
++  List<LivePlayQuality> qualities,
++  int quality,
++  LivePlayUrl links,
++});
++
++// A media EOF only describes one URL. Only two consecutive room responses
++// can confirm the broadcaster is offline. A failed request breaks that streak.
++Future<DouyuStream?> renewDouyuStream({
++  required LiveSite site,
++  required String roomId,
++  required String qualityName,
++  required bool Function() current,
++  Future<void> Function(Duration) wait = Future<void>.delayed,
++}) async {
++  var offline = false;
++  for (var attempt = 0; attempt < 3; attempt++) {
++    if (attempt > 0) await wait(Duration(seconds: attempt * 2));
++    if (!current()) return null;
++    try {
++      final room = await site.getRoomDetail(roomId: roomId)
++          .timeout(const Duration(seconds: 20));
++      if (!current()) return null;
++      if (!room.status && !room.isRecord) {
++        if (offline) return (room: room, qualities: <LivePlayQuality>[],
++            quality: -1, links: LivePlayUrl(urls: []));
++        offline = true;
++        continue;
++      }
++      offline = false;
++      final qualities = await site.getPlayQualites(detail: room)
++          .timeout(const Duration(seconds: 15));
++      if (!current()) return null;
++      if (qualities.isEmpty) continue;
++      final index = qualities.indexWhere((q) => q.quality == qualityName);
++      final quality = index < 0 ? 0 : index;
++      final links = await site.getPlayUrls(detail: room, quality: qualities[quality])
++          .timeout(const Duration(seconds: 30));
++      if (!current()) return null;
++      if (links.urls.isNotEmpty) {
++        return (room: room, qualities: qualities, quality: quality, links: links);
++      }
++    } catch (_) {
++      offline = false;
++    }
++  }
++  return null;
++}
 diff --git a/simple_live_app/lib/modules/live_room/live_room_controller.dart b/simple_live_app/lib/modules/live_room/live_room_controller.dart
-index bf689b5..e626901 100644
+index bf689b5..07c6733 100644
 --- a/simple_live_app/lib/modules/live_room/live_room_controller.dart
 +++ b/simple_live_app/lib/modules/live_room/live_room_controller.dart
-@@ -101,7 +101,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -1,4 +1,5 @@
+ import 'dart:async';
++import 'douyu_recovery.dart';
+ import 'dart:io';
+ 
+ import 'package:connectivity_plus/connectivity_plus.dart';
+@@ -101,7 +102,22 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
  
    /// 直播间加载失败
    var loadError = false.obs;
@@ -12,7 +75,11 @@ index bf689b5..e626901 100644
 +  int _roomVersion = 0;
 +  int _playVersion = 0;
 +  Timer? _watchdog;
-+  bool get _recoverPlayback => Platform.isMacOS && site.id == Constant.kDouyin;
++  bool get _douyu => Platform.isMacOS && site.id == Constant.kDouyu;
++  bool get _recoverPlayback =>
++      _douyu || (Platform.isMacOS && site.id == Constant.kDouyin);
++  int _renewals = 0;
++  bool _hadProgress = false;
 +
 +  void _cancelPlaybackCheck() {
 +    _playVersion++;
@@ -22,13 +89,14 @@ index bf689b5..e626901 100644
  
    // 开播时长状态变量
    var liveDuration = "00:00:00".obs;
-@@ -279,13 +290,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -279,13 +295,19 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
  
    /// 加载直播间信息
    void loadData() async {
 +    final version = ++_roomVersion;
 +    _cancelPlaybackCheck();
 +    _loadTrace = null;
++    _renewals = 0;
      try {
        SmartDialog.showLoading(msg: "");
        loadError.value = false;
@@ -42,7 +110,7 @@ index bf689b5..e626901 100644
  
        if (site.id == Constant.kDouyin) {
          // 1.6.0之前收藏的WebRid
-@@ -331,11 +347,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -331,11 +353,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
        initDanmau();
        liveDanmaku.start(detail.value?.danmakuData);
        startLiveDurationTimer(); // 启动开播时长定时器
@@ -60,7 +128,7 @@ index bf689b5..e626901 100644
      } finally {
        SmartDialog.dismiss(status: SmartStatus.loading);
      }
-@@ -343,6 +361,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -343,6 +367,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
  
    /// 初始化播放器
    void getPlayQualites() async {
@@ -68,7 +136,7 @@ index bf689b5..e626901 100644
      qualites.clear();
      currentQuality = -1;
  
-@@ -350,12 +369,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -350,12 +375,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
        var playQualites =
            await site.liveSite.getPlayQualites(detail: detail.value!);
  
@@ -83,7 +151,7 @@ index bf689b5..e626901 100644
        if (qualityLevel == 2) {
          //最高
          currentQuality = 0;
-@@ -390,12 +411,15 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -390,12 +417,15 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
    }
  
    void getPlayUrl() async {
@@ -99,7 +167,7 @@ index bf689b5..e626901 100644
      if (playUrl.urls.isEmpty) {
        SmartDialog.showToast("无法读取播放地址");
        return;
-@@ -406,16 +430,84 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -406,16 +436,136 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
      currentLineInfo.value = "线路${currentLineIndex + 1}";
      //重置错误次数
      mediaErrorRetryCount = 0;
@@ -133,12 +201,18 @@ index bf689b5..e626901 100644
 +    currentLineInfo.value = '线路${currentLineIndex + 1}';
 +    var idle = 0;
 +    var started = false;
++    _hadProgress = false;
++    var progressing = 0;
 +    var position = Duration.zero;
 +    _watchdog = Timer.periodic(const Duration(seconds: 1), (_) {
 +      if (version != _playVersion || isClosed) return;
 +      final state = player.state;
 +      if (state.position != position && state.position > Duration.zero) {
 +        started = true;
++        if (_douyu) {
++          _hadProgress = true;
++          if (++progressing >= 20) _renewals = 0;
++        }
 +      }
 +      if (state.position != position || isBackground ||
 +          (!state.playing && !state.buffering && !state.completed)) {
@@ -168,10 +242,13 @@ index bf689b5..e626901 100644
 +    // Coalesce error and completion notifications from the same failed URL.
 +    Future<void>.delayed(const Duration(milliseconds: 500), () {
 +      if (version != _playVersion || isClosed) return;
-+      if (currentLineIndex + 1 < playUrls.length) {
++      final moreLines = currentLineIndex + 1 < playUrls.length;
++      if (_douyu && (_hadProgress || !moreLines) && _renewals < 2) {
++        _renewDouyu(version);
++      } else if (moreLines) {
 +        currentLineIndex++;
 +        _openLine();
-+      } else if (currentQuality + 1 < qualites.length) {
++      } else if (!_douyu && currentQuality + 1 < qualites.length) {
 +        currentQuality++;
 +        getPlayUrl();
 +      } else {
@@ -182,10 +259,53 @@ index bf689b5..e626901 100644
 +    });
 +  }
 +
++  Future<void> _renewDouyu(int version) async {
++    final id = roomId;
++    bool current() => !isClosed && version == _playVersion && roomId == id;
++    _renewals++;
++    addSysMsg('斗鱼线路中断，正在重新获取播放地址');
++    final fresh = await renewDouyuStream(
++      site: site.liveSite,
++      roomId: id,
++      qualityName: currentQualityInfo.value,
++      current: current,
++    );
++    if (!current()) return;
++    if (fresh == null) {
++      // Unknown status is not an offline room. Try any remaining old line.
++      if (currentLineIndex + 1 < playUrls.length) {
++        currentLineIndex++;
++        _openLine();
++      } else {
++        error = '斗鱼直播连接中断，暂时无法获取新地址，请刷新重试';
++        loadError.value = true;
++      }
++      return;
++    }
++    detail.value = fresh.room;
++    online.value = fresh.room.online;
++    if (!fresh.room.status && !fresh.room.isRecord) {
++      liveStatus.value = false;
++      liveDanmaku.stop();
++      _liveDurationTimer?.cancel();
++      await player.stop();
++      return;
++    }
++    qualites.value = fresh.qualities;
++    currentQuality = fresh.quality;
++    currentQualityInfo.value = qualites[currentQuality].quality;
++    playUrls.value = fresh.links.urls;
++    playHeaders = fresh.links.headers;
++    currentLineIndex = 0;
++    liveStatus.value = true;
++    startLiveDurationTimer();
++    await _openLine();
++  }
++
    void initPlaylist() async {
      currentLineInfo.value = "线路${currentLineIndex + 1}";
      errorMsg.value = "";
-@@ -443,6 +535,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -443,6 +593,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
  
    @override
    void mediaEnd() async {
@@ -196,7 +316,7 @@ index bf689b5..e626901 100644
      super.mediaEnd();
      if (mediaErrorRetryCount < 2) {
        Log.d("播放结束，尝试第${mediaErrorRetryCount + 1}次刷新");
-@@ -470,6 +566,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -470,6 +624,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
    int mediaErrorRetryCount = 0;
    @override
    void mediaError(String error) async {
@@ -207,7 +327,7 @@ index bf689b5..e626901 100644
      super.mediaEnd();
      if (mediaErrorRetryCount < 2) {
        Log.d("播放失败，尝试第${mediaErrorRetryCount + 1}次刷新");
-@@ -974,6 +1074,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -974,6 +1132,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
        return;
      }
  
@@ -216,7 +336,7 @@ index bf689b5..e626901 100644
      rxSite.value = site;
      rxRoomId.value = roomId;
  
-@@ -999,7 +1101,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+@@ -999,7 +1159,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
  错误信息：
  ${error?.toString()}
  ----------------
@@ -225,7 +345,7 @@ index bf689b5..e626901 100644
      SmartDialog.showToast("已复制错误信息");
    }
  
-@@ -1053,6 +1155,8 @@ ${error?.stackTrace}''');
+@@ -1053,6 +1213,8 @@ ${error?.stackTrace}''');
  
    @override
    void onClose() {
@@ -1020,17 +1140,20 @@ index 03ba186..1021322 100644
      );
 diff --git a/simple_live_app/test/douyin_search_test.dart b/simple_live_app/test/douyin_search_test.dart
 new file mode 100644
-index 0000000..d6d1bfd
+index 0000000..74d3ad0
 --- /dev/null
 +++ b/simple_live_app/test/douyin_search_test.dart
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,79 @@
 +import 'package:flutter_test/flutter_test.dart';
 +import 'package:simple_live_app/modules/search/douyin/douyin_search_controller.dart';
 +import 'package:simple_live_app/modules/search/douyin/douyin_search_results.dart';
 +import 'package:simple_live_app/app/sites.dart';
 +import 'package:simple_live_core/simple_live_core.dart';
 +
++import 'douyu_recovery_test.dart' as douyu;
++
 +void main() {
++  group('Douyu playback recovery', douyu.main);
 +  Map room(String id) => {'lives': {'rawdata': {
 +    'owner': {'web_rid': id, 'nickname': '主播'},
 +    'title': '游戏直播', 'cover': {'url_list': ['https://example.com/cover.jpg']},
@@ -1098,6 +1221,74 @@ index 0000000..d6d1bfd
 +    ]) {
 +      expect(DouyinSearchController.roomIdFromUri(Uri.parse(url)), isNull);
 +    }
++  });
++}
+diff --git a/simple_live_app/test/douyu_recovery_test.dart b/simple_live_app/test/douyu_recovery_test.dart
+new file mode 100644
+index 0000000..7607e23
+--- /dev/null
++++ b/simple_live_app/test/douyu_recovery_test.dart
+@@ -0,0 +1,62 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:simple_live_app/modules/live_room/douyu_recovery.dart';
++import 'package:simple_live_core/simple_live_core.dart';
++
++class Rooms extends LiveSite {
++  Rooms(this.responses);
++  final List<bool?> responses;
++  int calls = 0;
++  @override
++  Future<LiveRoomDetail> getRoomDetail({required String roomId}) async {
++    final status = responses[calls++];
++    if (status == null) throw Exception('timeout');
++    return LiveRoomDetail(roomId: roomId, status: status, title: '', cover: '',
++        userName: '', userAvatar: '', online: 1, introduction: '', notice: '',
++        url: '', data: 'request-$calls');
++  }
++
++  @override
++  Future<List<LivePlayQuality>> getPlayQualites({required LiveRoomDetail detail}) async =>
++      [for (final name in ['high', 'low']) LivePlayQuality(quality: name, data: detail.data)];
++
++  @override
++  Future<LivePlayUrl> getPlayUrls({required LiveRoomDetail detail,
++      required LivePlayQuality quality}) async =>
++      LivePlayUrl(urls: ['https://example.org/${quality.data}/${quality.quality}']);
++}
++
++void main() {
++  Future<DouyuStream?> renew(Rooms site) => renewDouyuStream(
++    site: site, roomId: '123', qualityName: 'low',
++    current: () => true, wait: (_) async {},
++  );
++
++  test('a transient offline response refreshes URLs with the selected quality', () async {
++    final result = await renew(Rooms([false, true]));
++    expect(result!.links.urls, ['https://example.org/request-2/low']);
++    expect(result.room.status, isTrue);
++  });
++
++  test('two consecutive offline reports end playback', () async {
++    final site = Rooms([false, false]);
++    final result = await renew(site);
++    expect(result!.room.status, isFalse);
++    expect(site.calls, 2);
++  });
++
++  test('network failure interrupts offline confirmation and retries are bounded', () async {
++    final site = Rooms([false, null, false]);
++    expect(await renew(site), isNull);
++    expect(site.calls, 3);
++  });
++
++  test('switching rooms cancels pending recovery', () async {
++    final site = Rooms([false, true]);
++    var active = true;
++    final result = await renewDouyuStream(site: site, roomId: '123',
++        qualityName: 'low', current: () => active,
++        wait: (_) async { active = false; });
++    expect(result, isNull);
++    expect(site.calls, 1);
 +  });
 +}
 diff --git a/simple_live_core/lib/src/common/douyin_category_parser.dart b/simple_live_core/lib/src/common/douyin_category_parser.dart
@@ -1551,6 +1742,53 @@ index 9c1fc82..d242745 100644
      var items = <LiveRoomItem>[];
      for (var item in result["data"] ?? []) {
        var itemData = json.decode(item["lives"]["rawdata"].toString());
+diff --git a/simple_live_core/lib/src/douyu_site.dart b/simple_live_core/lib/src/douyu_site.dart
+index 5ed6c6b..ee72a41 100644
+--- a/simple_live_core/lib/src/douyu_site.dart
++++ b/simple_live_core/lib/src/douyu_site.dart
+@@ -140,9 +140,12 @@ class DouyuSite implements LiveSite {
+ 
+     List<String> urls = [];
+     for (var item in data.cdns) {
+-      var url = await getPlayUrl(detail.roomId, args, data.rate, item);
+-      if (url.isNotEmpty) {
+-        urls.add(url);
++      try {
++        final url = await getPlayUrl(detail.roomId, args, data.rate, item);
++        if (url.isNotEmpty && !urls.contains(url)) urls.add(url);
++      } catch (_) {
++        // A single unavailable CDN must not discard the other lines.
++        continue;
+       }
+     }
+     return LivePlayUrl(urls: urls);
+@@ -166,6 +169,12 @@ class DouyuSite implements LiveSite {
+       formUrlEncoded: true,
+     );
+ 
++    final payload = result["data"];
++    if (payload is! Map || payload["rtmp_live"] is! String ||
++        (payload["rtmp_live"] as String).isEmpty) return "";
++    final base = Uri.tryParse(payload["rtmp_url"].toString());
++    if (base == null || !base.hasAuthority || base.host.isEmpty ||
++        !['http', 'https'].contains(base.scheme)) return "";
+     return "${result["data"]["rtmp_url"]}/${HtmlUnescape().convert(result["data"]["rtmp_live"].toString())}";
+   }
+ 
+@@ -306,7 +315,12 @@ class DouyuSite implements LiveSite {
+     } else {
+       roomInfo = result["room"];
+     }
+-    return roomInfo;
++    final status = int.tryParse(roomInfo["show_status"].toString());
++    if (status != 1 && status != 2 && status != 0) {
++      throw const FormatException('斗鱼直播状态缺失');
++    }
++    return {...roomInfo, 'show_status': status,
++      'videoLoop': int.tryParse(roomInfo['videoLoop'].toString()) ?? 0};
+   }
+ 
+   //生成指定长度的16进制随机字符串
 diff --git a/simple_live_core/test/douyin_session_test.dart b/simple_live_core/test/douyin_session_test.dart
 new file mode 100644
 index 0000000..3a4db42
